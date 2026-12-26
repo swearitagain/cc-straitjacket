@@ -4,6 +4,28 @@
 
 本仓库仅发布代码。原始角色资源、游戏与模组文件、参考材质、个人存档、实机截图及第三方程序均需自行在本地准备。请只使用有权使用的素材。
 
+## 衣柜光晕
+
+在白衣版的发夹与领章上使用工坊支持的自发光材质。只拆出饰件图集里红宝石所在的 60 和 76 个三角面，沿用原贴图。脸、眼睛、头发、皮肤和衣料继续使用原有着色器。手、腿的封包和姿态模板无需更换版本。
+
+先完成下文的基线构建和检查，再把工坊的 [make_matbin.py](https://github.com/aa903061825/NightreignModSource/blob/d191fb9f131056ea28b892f8f62c20821ed12426/workshop/tools/make_matbin.py) 原文件保存至 `.local/bin/make_matbin.py`。请保留原始换行，生成前会核对脚本 SHA-256。
+
+```powershell
+python src/glow.py
+python checks/verify_glow.py
+python -m unittest discover -s checks -p "test_*.py" -v
+```
+
+使用 **`dist/glow/CC_Straitjacket.zip`** 导入，配套模板在同一目录。该包有四个部件及一份 `material/CCS3_CrimsonGlow.matbin`。默认自发光强度 0.055、光晕 0.36，可用 `--strength` 和 `--halo` 调整构建参数。材质的四个采样器与 FLVER 都引用同一张饰件图集的对应通道。
+
+在「自制」中穿上白衣版，打开「调整」，将列表向上滚到「光照」。保持亮度不变，依次检查光晕 0%、原样和 200%。[工坊制作说明](https://github.com/aa903061825/NightreignModSource/blob/d191fb9f131056ea28b892f8f62c20821ed12426/workshop/README.md) 说明了材质文件的布局。
+
+### 区分导入、控件和渲染
+
+1. 查看启动器导入的记录是否自动出现 `glow = true`，核实 `USER_MATERIALS` 已就绪。不要手改登记表。
+2. 在同一角色、同一镜头下调整滑条，观察发夹与领章。姿态日志中的 `SKIN_LIGHT_LOOK` 会给出衣柜传入的倍率。
+3. 可用 `python checks/light_log.py <日志路径> --model 7906` 查看倍率和绘制计数。换成自己的实际型号。各档建议保持超过两次统计间隔。`lit_draws` 是整进程累计值，需与同一时段截图一起核实。若出现 `SKIN_LIGHT_HEAP_OFF reason=top_in_use` 且 `no_heap` 递增、`lit_draws` 不动，说明渲染环节没有应用光照，单凭滑条和登记不能判断画面已改变。
+
 ## 项目结构
 
 | 位置 | 用途 |
