@@ -151,19 +151,19 @@ def snapshot_tree(root: Path) -> dict[str, str]:
     return snap
 
 
-def make_test_v110_pack(tmp: Path) -> Path:
+def make_test_v120_pack(tmp: Path) -> Path:
     pose_obj = json.loads((ROOT / "assets" / "pose.json").read_bytes().decode("utf-8-sig"))
     pose_obj["bodyShape"]["shoulder"] = 0.31
-    pose_v110 = tmp / "pose-v110.json"
-    pose_v110.write_text(json.dumps(pose_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    out = tmp / "CC皮肤-v1.1.0.ccpack"
+    pose_v120 = tmp / "pose-v120.json"
+    pose_v120.write_text(json.dumps(pose_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    out = tmp / "CC皮肤-v1.2.0.ccpack"
     pack_builder.build_pack(
         out_path=out,
-        version="1.1.0",
+        version="1.2.0",
         variant="glow-switch",
-        notes="测试离线升级包 v1.1.0",
+        notes="测试离线升级包 v1.2.0",
         skin_zip=ROOT / "assets" / "glow-switch.zip",
-        pose_json=pose_v110,
+        pose_json=pose_v120,
         voice_file=ROOT / "assets" / "27163-1.0.0-full.nrvoice",
         voice_icon=ROOT / "assets" / "27163.png",
         portrait_file=ROOT / "assets" / "portrait.png",
@@ -190,7 +190,7 @@ def case_fresh(tmp: Path, beta: int) -> dict:
     assert rc == 0 and rep["ok"], rep
     rc, rep = run_mgr("check", app, state, voice=True)
     assert rc == 0 and rep["ok"] and rep["status"] == "已安装", rep
-    assert rep["installedVersion"] == "1.0.0" and rep["slot"] == "第 1 格 · 7900", rep
+    assert rep["installedVersion"] == "1.1.0" and rep["slot"] == "第 1 格 · 7900", rep
     assert not rep["canInstall"] and not rep["canRepair"] and rep["canUninstall"] and rep["canUndo"], rep
 
     us = json.loads((app / "Data/Skins/_user/user-skins.json").read_bytes())
@@ -295,21 +295,21 @@ def case_30slot_full(tmp: Path) -> dict:
     return {"case": "30slot_full_guard", "pass": True}
 
 
-def case_offline_upgrade(tmp: Path, v110_pack: Path) -> dict:
+def case_offline_upgrade(tmp: Path, v120_pack: Path) -> dict:
     case_dir = tmp / "upgrade-pack"
     state = tmp / "state-upgrade-pack"
     app = clone_host(9, case_dir)
     rc, rep = run_mgr("install", app, state, voice=True)
     assert rc == 0 and rep["ok"]
-    v100_snap = snapshot_tree(app / "Data")
+    v110_snap = snapshot_tree(app / "Data")
 
-    rc, rep = run_mgr("check", app, state, voice=True, pack_path=v110_pack)
-    assert rc == 0 and rep["status"] == "待更新" and rep["installedVersion"] == "1.0.0" and rep["packageVersion"] == "1.1.0" and rep["canInstall"], rep
+    rc, rep = run_mgr("check", app, state, voice=True, pack_path=v120_pack)
+    assert rc == 0 and rep["status"] == "待更新" and rep["installedVersion"] == "1.1.0" and rep["packageVersion"] == "1.2.0" and rep["canInstall"], rep
 
-    rc, rep = run_mgr("install", app, state, voice=True, pack_path=v110_pack)
+    rc, rep = run_mgr("install", app, state, voice=True, pack_path=v120_pack)
     assert rc == 0 and rep["ok"], rep
-    rc, rep = run_mgr("check", app, state, voice=True, pack_path=v110_pack)
-    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.1.0", rep
+    rc, rep = run_mgr("check", app, state, voice=True, pack_path=v120_pack)
+    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.2.0", rep
     pose_now = json.loads((app / "Data/Runtime/Native/SponsorPose/pose-retarget/CC_Straitjacket.json").read_bytes())
     assert pose_now["bodyShape"]["shoulder"] == 0.31
 
@@ -320,9 +320,9 @@ def case_offline_upgrade(tmp: Path, v110_pack: Path) -> dict:
 
     rc, rep = run_mgr("undo", app, state)
     assert rc == 0 and rep["ok"], rep
-    assert snapshot_tree(app / "Data") == v100_snap
+    assert snapshot_tree(app / "Data") == v110_snap
     rc, rep = run_mgr("check", app, state, voice=True, pack_path=DEFAULT_PACK)
-    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.0.0", rep
+    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.1.0", rep
 
     for tamper_kind in ("manifest", "sig", "payload", "extra"):
         bad_pack = tmp / f"tampered-{tamper_kind}.ccpack"
@@ -494,7 +494,7 @@ def case_safety_guards(tmp: Path) -> dict:
     rc, rep = run_mgr("undo", app, state)
     assert rc != 0 and not rep["ok"], rep
 
-    # Unsupported version blocked
+    # Unsupported version blocked for fresh install (even in compat mode!)
     case_dir = tmp / "bad-ver"
     state = tmp / "state-bad-ver"
     app = clone_host(9, case_dir)
@@ -505,6 +505,104 @@ def case_safety_guards(tmp: Path) -> dict:
     rc, rep = run_mgr("check", app, state)
     assert rep["status"] == "版本不支持" and not rep["canInstall"], rep
     return {"case": "safety_guards_conflicts_uninstall_drift_version", "pass": True}
+
+
+def case_future_beta10_compat_repair(tmp: Path) -> dict:
+    """Simulate Hajimi updating to future beta10 (unknown DLLs) wiping config.toml -> compat repair succeeds!"""
+    case_dir = tmp / "future-beta10"
+    state = tmp / "state-future-beta10"
+    app = clone_host(9, case_dir)
+    rc, rep = run_mgr("install", app, state, voice=True)
+    assert rc == 0 and rep["ok"], rep
+
+    # Simulate Hajimi update to 2.8.2-preview-10 overwriting config.toml and changing runtime DLL bytes
+    rv = app / "Data/Runtime/release-version.json"
+    rv_obj = json.loads(rv.read_bytes())
+    rv_obj["releaseId"] = "2.8.2-preview-10"
+    rv_obj["previewSequence"] = 10
+    rv.write_text(json.dumps(rv_obj), encoding="utf-8")
+    # Overwrite config.toml with fresh official beta9 config (wiping CC_Straitjacket.json)
+    cfg_dst = app / "Data/Runtime/Native/SponsorPose/pose-retarget/config.toml"
+    shutil.copy2(LAB / "beta9/Launcher/App/Data/Runtime/Native/SponsorPose/pose-retarget/config.toml", cfg_dst)
+    # Replace DLLs with modified copies (unlink hardlink first!)
+    for rel_dll in ("NightreignModLauncher.Core.dll", "Data/Runtime/Native/WardrobePanel/WardrobePanel.dll"):
+        p = app / rel_dll
+        raw = p.read_bytes()
+        p.unlink()
+        p.write_bytes(raw + b"\x00")
+    wiped_snap = snapshot_tree(app / "Data")
+
+    # Check must detect update + compat mode and enable repair!
+    rc, rep = run_mgr("check", app, state, voice=True)
+    assert rc == 0 and rep["ok"] and rep["status"] == "需修复" and rep["canRepair"], rep
+    assert "2.8.2-preview-10" in rep["message"] and "config.toml" in rep["message"], rep["message"]
+
+    # Repair succeeds WITHOUT invoking Bridge.exe / Import*.dll!
+    rc, rep = run_mgr("repair", app, state, voice=True)
+    assert rc == 0 and rep["ok"], rep
+    rc, rep = run_mgr("check", app, state, voice=True)
+    assert rc == 0 and rep["ok"] and rep["status"] == "已安装" and not rep["canRepair"], rep
+
+    # Undo restores wiped state cleanly
+    rc, rep = run_mgr("undo", app, state)
+    assert rc == 0 and rep["ok"], rep
+    assert snapshot_tree(app / "Data") == wiped_snap
+
+    # Also verify that if a DCX file IS corrupted on unverified beta10, repair is safely refused!
+    lod_p = app / "Data/Skins/_user/content/parts/hd_m_7900_l.partsbnd.dcx"
+    b = bytearray(lod_p.read_bytes())
+    b[64] ^= 0xAA
+    lod_p.write_bytes(bytes(b))
+    rc, rep = run_mgr("check", app, state, voice=True)
+    assert rc == 0 and rep["status"] == "版本不支持" and not rep["canRepair"], rep
+    return {"case": "future_beta10_compat_pose_repair_and_dcx_guard", "pass": True}
+
+
+def case_beta9_recovers_other_7_custom_skins(tmp: Path) -> dict:
+    """Simulate beta8->beta9 wiping config.toml across 8 co-installed custom skins -> recovers ALL 8 & undo."""
+    case_dir = tmp / "recover-7-peers"
+    state = tmp / "state-recover-7"
+    app = clone_host(9, case_dir)
+    seed_legacy(app)
+    # First upgrade CC皮肤 normally
+    rc, rep = run_mgr("install", app, state, voice=True)
+    assert rc == 0 and rep["ok"], rep
+
+    # Now simulate Hajimi updater wiping config.toml back to official 62-profile beta9 table
+    cfg_dst = app / "Data/Runtime/Native/SponsorPose/pose-retarget/config.toml"
+    orig_official = (LAB / "beta9/Launcher/App/Data/Runtime/Native/SponsorPose/pose-retarget/config.toml").read_bytes()
+    cfg_dst.write_bytes(orig_official)
+    official_count = len(tomllib.loads(orig_official.decode("utf-8-sig"))["profiles"])
+    wiped_snap = snapshot_tree(app / "Data")
+
+    rc, rep = run_mgr("check", app, state, voice=True)
+    assert rc == 0 and rep["ok"] and rep["status"] == "需修复" and rep["canRepair"], rep
+    peer_row = next(r for r in rep["items"] if r["name"] == "其他自制姿态")
+    assert peer_row["state"] == "缺失" and "7 套" in peer_row["detail"], peer_row
+
+    # Repair restores BOTH CC皮肤 and all 7 other custom skins!
+    rc, rep = run_mgr("repair", app, state, voice=True)
+    assert rc == 0 and rep["ok"], rep
+    cfg_after = tomllib.loads(cfg_dst.read_text("utf-8-sig"))
+    assert len(cfg_after["profiles"]) == official_count + 8, (len(cfg_after["profiles"]), official_count)
+    rc, rep = run_mgr("check", app, state, voice=True)
+    assert rc == 0 and rep["ok"] and rep["status"] == "已安装", rep
+    assert next(r for r in rep["items"] if r["name"] == "其他自制姿态")["state"] == "正常"
+
+    # Undo restores wiped config.toml byte-for-byte
+    rc, rep = run_mgr("undo", app, state)
+    assert rc == 0 and rep["ok"], rep
+    assert snapshot_tree(app / "Data") == wiped_snap
+
+    # Re-repair, then uninstall CC皮肤 -> verify the OTHER 7 custom skins stay registered!
+    rc, rep = run_mgr("repair", app, state, voice=True)
+    assert rc == 0 and rep["ok"]
+    rc, rep = run_mgr("uninstall", app, state)
+    assert rc == 0 and rep["ok"], rep
+    cfg_post_uninst = tomllib.loads(cfg_dst.read_text("utf-8-sig"))
+    assert len(cfg_post_uninst["profiles"]) == official_count + 7
+    assert all(p["file"] != "CC_Straitjacket.json" for p in cfg_post_uninst["profiles"])
+    return {"case": "beta9_recovers_all_7_other_custom_skins_and_preserves_on_uninstall", "pass": True}
 
 
 def case_gui_probe(tmp: Path) -> dict:
@@ -541,7 +639,7 @@ def run_all() -> dict:
     scratch_base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="run-", dir=scratch_base) as td:
         tmp = Path(td)
-        v110_pack = make_test_v110_pack(tmp)
+        v120_pack = make_test_v120_pack(tmp)
         jobs = [
             (case_fresh, (tmp, 8)),
             (case_fresh, (tmp, 9)),
@@ -552,10 +650,12 @@ def run_all() -> dict:
             (case_30slot, (tmp, "slot29_last", list(range(29)), 29)),
             (case_30slot, (tmp, "slot12_gap", [i for i in range(15) if i != 12], 12)),
             (case_30slot_full, (tmp,)),
-            (case_offline_upgrade, (tmp, v110_pack)),
+            (case_offline_upgrade, (tmp, v120_pack)),
             (case_repair, (tmp,)),
             (case_voice, (tmp,)),
             (case_safety_guards, (tmp,)),
+            (case_future_beta10_compat_repair, (tmp,)),
+            (case_beta9_recovers_other_7_custom_skins, (tmp,)),
             (case_gui_probe, (tmp,)),
         ]
         results = []

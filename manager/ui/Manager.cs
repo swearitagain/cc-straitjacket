@@ -14,8 +14,8 @@ using System.Collections.Generic;
 
 [assembly:AssemblyTitle("CC皮肤管理器")]
 [assembly:AssemblyProduct("CC皮肤")]
-[assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("1.0.0.0")]
+[assembly:AssemblyVersion("1.1.0.0")]
+[assembly:AssemblyFileVersion("1.1.0.0")]
 
 internal class Row {
     public string name {get;set;}
@@ -345,6 +345,7 @@ internal sealed class Manager:Form {
         Shown+=async(s,e)=>{
             string dir="",chosen="";
             foreach(string a in args){
+                if(a=="--launch-guard")continue;
                 if(a.EndsWith(".ccpack",StringComparison.OrdinalIgnoreCase)&&File.Exists(a))chosen=Path.GetFullPath(a);
                 else if(Directory.Exists(a)||File.Exists(a))dir=Core.FindApp(a);
             }
@@ -638,6 +639,25 @@ internal sealed class Manager:Form {
             File.WriteAllText(Path.Combine(Core.Root,"probe.json"),new JavaScriptSerializer().Serialize(r),Encoding.UTF8);
         }
 #else
+        if(args.Any(a=>a=="--launch-guard")){
+            string dir="";
+            foreach(string a in args){
+                if(a!="--launch-guard" && (Directory.Exists(a)||File.Exists(a)))dir=Core.FindApp(a);
+            }
+            if(dir=="")dir=Core.Guess();
+            if(dir!=""){
+                try{
+                    var rep=Core.Invoke("check",dir,false,"");
+                    if(rep!=null && rep.ok && !rep.canRepair && !rep.canInstall && rep.status=="已安装"){
+                        string launcher=Path.Combine(dir,"NightreignModLauncher.exe");
+                        if(File.Exists(launcher)){
+                            Process.Start(new ProcessStartInfo(launcher){WorkingDirectory=dir,UseShellExecute=true});
+                            return;
+                        }
+                    }
+                }catch(Exception){}
+            }
+        }
         Application.Run(new Manager(args));
 #endif
     }

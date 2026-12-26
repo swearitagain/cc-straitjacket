@@ -334,11 +334,11 @@ def build_pack(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build signed .ccpack package")
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default="1.1.0")
     ap.add_argument("--variant", default="glow-switch")
     ap.add_argument(
         "--notes",
-        default="CC皮肤 增强版：统一名称与头像、16 组动态表情（含实机闭眼修正）、独立远景优化、红宝石光晕开关、64 段实机验证日语语音，适配基米 2.8.2 beta8 与 beta9 全部 30 槽。",
+        default="CC皮肤 v1.1.0：新增基米新版本跨版本兼容修复（后续更新重置 config.toml 可直接恢复无需重装外观）、同机其他自制皮肤丢失姿态登记自动检测与一键补登、以及启动前自动守卫脚本。",
     )
     ap.add_argument("--out", type=Path, default=DIST / f"{PRODUCT}.ccpack")
     ap.add_argument("--skin-zip", type=Path, default=ASSETS / "glow-switch.zip")

@@ -725,6 +725,88 @@ def scan_voices(
     return result
 
 
+def find_unregistered_custom_poses(
+    pose_dir: Path,
+    pose_cfg: dict[str, Any],
+    user_rows: list[dict[str, Any]],
+    own_slot: int | None,
+    own_pose_file: str,
+) -> list[dict[str, Any]]:
+    """Detect other installed custom skins whose valid pose JSONs exist on disk but were wiped from config.toml."""
+    if not pose_dir.is_dir():
+        return []
+    other_rows = {r["slot"]: r for r in user_rows if r["slot"] != own_slot}
+    if not other_rows:
+        return []
+
+    reg_files = {str(p.get("file", "")).casefold() for p in pose_cfg.get("profiles", [])}
+    reg_names: set[str] = set()
+    reg_ids: set[int] = set()
+    for p in pose_cfg.get("profiles", []):
+        pf = pose_dir / str(p.get("file", ""))
+        if pf.is_file():
+            try:
+                obj = json.loads(pf.read_bytes().decode("utf-8-sig"))
+                reg_names.add(str(obj.get("name", "")).casefold())
+                for sid in obj.get("skinIds", []):
+                    if type(sid) is int:
+                        reg_ids.add(sid)
+            except Exception:
+                continue
+
+    found: list[dict[str, Any]] = []
+    seen_names: set[str] = set(reg_names)
+    seen_ids: set[int] = set(reg_ids)
+
+    for f in sorted(pose_dir.glob("*.json"), key=lambda x: x.name.casefold()):
+        if f.name.casefold() in reg_files or f.name.casefold() == own_pose_file.casefold():
+            continue
+        if not re.fullmatch(r'[^\\/:*?"<>\x00-\x1f|\']+\.json', f.name) or f.name.startswith("."):
+            continue
+        try:
+            assert_no_reparse(f)
+            raw = f.read_bytes()
+            obj = json.loads(raw.decode("utf-8-sig"))
+        except Exception:
+            continue
+        if obj.get("schema") != "EldenNR.PoseRetarget.Profile.v1":
+            continue
+        pname = str(obj.get("name", "")).strip()
+        if not pname or pname.casefold() in seen_names:
+            continue
+        src = obj.get("source")
+        dst = obj.get("target")
+        if not isinstance(src, list) or len(src) != 150 or not isinstance(dst, list) or not dst:
+            continue
+        sm = obj.get("secondaryMotion") or {}
+        if sm.get("engine") == "native-physbone-v1":
+            nodes = {n.get("bone") for c in sm.get("chains", []) for n in c.get("nodes", [])}
+            if len(nodes) > 512:
+                continue
+        sids = obj.get("skinIds")
+        if not isinstance(sids, list) or not sids or not all(type(k) is int and k > 0 for k in sids):
+            continue
+        if seen_ids.intersection(sids):
+            continue
+        matched_slots = [s for s in other_rows if set(slot_skin_ids(s)) == set(sids)]
+        if len(matched_slots) != 1:
+            continue
+        mslot = matched_slots[0]
+        seen_names.add(pname.casefold())
+        seen_ids.update(sids)
+        found.append(
+            {
+                "file": f.name,
+                "name": pname,
+                "slot": mslot,
+                "model": 7900 + mslot,
+                "skinName": str(other_rows[mslot].get("name", f"槽位{mslot + 1}")),
+                "sha256": sha256_bytes(raw),
+            }
+        )
+    return found
+
+
 def analyze(
     app: Path,
     pack_path: Path,
@@ -746,6 +828,7 @@ def analyze(
         "releaseId": None,
         "launcherVersion": None,
         "importDllName": None,
+        "runtimeMode": "full",
         "gameVersion": "",
         "gameDir": None,
         "receipt": None,
@@ -759,6 +842,7 @@ def analyze(
         "needsSkinStage": False,
         "needsPoseWrite": False,
         "needsVoiceWrite": False,
+        "unregisteredPeers": [],
         "skinCorrupt": False,
         "poseCorrupt": False,
         "voiceInfo": None,
@@ -923,14 +1007,37 @@ def analyze(
     ctx["gameDir"] = game_dir
 
     if version_errors:
-        ctx["fatalBlock"] = True
-        ctx["items"].append({"name": "游戏版本", "state": "不支持", "detail": "；".join(version_errors)})
-        ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
-        ctx["status"] = "版本不支持"
-        ctx["message"] = version_errors[0]
-        ctx["ok"] = can_undo
-        return ctx
+        # Check whether structural schemas are still compatible for cross-version pose/voice repair (e.g. beta10+)
+        pose_cfg_path_probe = data_dir / "Runtime" / "Native" / "SponsorPose" / "pose-retarget" / "config.toml"
+        schema_compatible = False
+        if userskins_v2.is_file() and pose_cfg_path_probe.is_file():
+            try:
+                parse_pose_config(pose_cfg_path_probe)
+                read_user_skins(data_dir / "Skins" / "_user" / "user-skins.json")
+                schema_compatible = True
+            except ManagerError:
+                schema_compatible = False
+        if not schema_compatible:
+            ctx["fatalBlock"] = True
+            ctx["items"].append({"name": "游戏版本", "state": "不支持", "detail": "；".join(version_errors)})
+            ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
+            ctx["status"] = "版本不支持"
+            ctx["message"] = version_errors[0]
+            ctx["ok"] = can_undo
+            return ctx
+        ctx["runtimeMode"] = "compat"
+        ctx["items"].append(
+            {
+                "name": "游戏版本",
+                "state": "待检查",
+                "detail": (
+                    f"基米 {ctx['gameVersion']}（新版本兼容模式：支持检测与修复姿态登记/语音；"
+                    "如需重新导入外观部件请等待新版管理器适配）"
+                ),
+            }
+        )
     else:
+        ctx["runtimeMode"] = "full"
         l_note = f" / 启动器 {matched_launcher}" if matched_launcher else ""
         gd_note = " · 游戏本体目录已定位" if game_dir else f" · 注意：{game_dir_err}"
         ctx["items"].append(
@@ -1171,7 +1278,11 @@ def analyze(
         )
         ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
 
-        if ctx["freeSlot"] is None:
+        if ctx["runtimeMode"] != "full":
+            ctx["status"] = "版本不支持"
+            ctx["message"] = f"当前基米版本（{ctx['gameVersion']}）尚未收录导入模块，暂不支持全新安装，请等待新版管理器适配。"
+            ctx["canInstall"] = False
+        elif ctx["freeSlot"] is None:
             ctx["status"] = "槽位已满"
             ctx["message"] = "基米 30 个自制槽位已满，请先释放一个槽位再安装。"
             ctx["canInstall"] = False
@@ -1470,10 +1581,33 @@ def analyze(
     if skin_in_use:
         hq_row_detail += "（当前衣柜已穿戴）"
 
+    # Detect other installed custom skins whose valid pose JSONs were dropped from config.toml (e.g. after Hajimi update)
+    unregistered_peers = find_unregistered_custom_poses(pose_dir, pose_cfg, rows, slot, pose_meta["file"])
+    ctx["unregisteredPeers"] = unregistered_peers
+
     ctx["items"].append({"name": "高精度外观", "state": hq_row_state, "detail": hq_row_detail})
     ctx["items"].append({"name": "远景外观", "state": lod_row_state, "detail": lod_row_detail})
     ctx["items"].append({"name": "动态表情", "state": face_row_state, "detail": face_row_detail})
     ctx["items"].append({"name": "姿态与物理", "state": pose_row_state, "detail": pose_row_detail})
+    if unregistered_peers:
+        pnames = "、".join(p["skinName"] for p in unregistered_peers[:4]) + (
+            f" 等 {len(unregistered_peers)} 套" if len(unregistered_peers) > 4 else ""
+        )
+        ctx["items"].append(
+            {
+                "name": "其他自制姿态",
+                "state": "缺失",
+                "detail": f"检测到另外 {len(unregistered_peers)} 套已装自制皮肤丢失 config.toml 登记（{pnames}），点击「修复」可安全补登并保留备份",
+            }
+        )
+    else:
+        ctx["items"].append(
+            {
+                "name": "其他自制姿态",
+                "state": "正常",
+                "detail": "未发现其他已装自制皮肤丢失姿态登记",
+            }
+        )
     _append_voice_row(ctx, voice_info, with_voice, voice_in_use=voice_in_use, is_downgrade=is_downgrade)
     ctx["items"].append(
         {
@@ -1493,6 +1627,8 @@ def analyze(
     ctx["needsVoiceWrite"] = with_voice and voice_info["state"] != "ok"
     voice_corrupt = with_voice and voice_info["state"] == "corrupt"
     voice_needs_install = with_voice and voice_info["state"] in ("absent", "legacy", "outdated")
+    prev_rel = str((receipt or {}).get("releaseId", ""))
+    hajimi_updated = bool(prev_rel and release_id and prev_rel != release_id)
 
     # Compute final buttons & status
     ctx["canUninstall"] = is_managed
@@ -1505,7 +1641,15 @@ def analyze(
             "如需回退请点击「撤销上次变更」或先卸载。"
         )
     elif is_upgrade:
-        if ctx["needsSkinStage"] and game_dir is None:
+        if ctx["needsSkinStage"] and ctx["runtimeMode"] != "full":
+            ctx["canInstall"] = False
+            ctx["canRepair"] = bool(ctx["needsPoseWrite"] or unregistered_peers)
+            ctx["status"] = "需修复" if ctx["canRepair"] else "版本不支持"
+            ctx["message"] = (
+                f"当前基米 {ctx['gameVersion']} 处于兼容模式，暂不支持重导入模型；"
+                + ("但可先点击「修复」恢复丢失的姿态登记。" if ctx["canRepair"] else "请等待新版管理器适配后再升级外观。")
+            )
+        elif ctx["needsSkinStage"] and game_dir is None:
             ctx["canInstall"] = False
             ctx["canRepair"] = False
             ctx["status"] = "缺少游戏本体"
@@ -1525,9 +1669,13 @@ def analyze(
                 )
     else:
         # Same version
-        any_corrupt = ctx["skinCorrupt"] or ctx["poseCorrupt"] or voice_corrupt
+        any_corrupt = ctx["skinCorrupt"] or ctx["poseCorrupt"] or voice_corrupt or bool(unregistered_peers)
         if any_corrupt:
-            if ctx["needsSkinStage"] and game_dir is None:
+            if ctx["needsSkinStage"] and ctx["runtimeMode"] != "full":
+                ctx["canRepair"] = False
+                ctx["status"] = "版本不支持"
+                ctx["message"] = f"外观部件受损且当前基米 {ctx['gameVersion']} 尚未收录导入模块，请等待新版管理器适配后再重建外观。"
+            elif ctx["needsSkinStage"] and game_dir is None:
                 ctx["canRepair"] = False
                 ctx["status"] = "缺少游戏本体"
                 ctx["message"] = game_dir_err or "未定位到游戏本体目录，无法重建损坏的外观文件。"
@@ -1535,7 +1683,22 @@ def analyze(
                 ctx["canRepair"] = True
                 ctx["canInstall"] = False
                 ctx["status"] = "需修复"
-                ctx["message"] = "检测到部分受管文件缺失或校验不符，点击「修复」即可按签名包校验并还原。"
+                if not ctx["skinCorrupt"] and (ctx["poseCorrupt"] or unregistered_peers):
+                    upd_prefix = (
+                        f"检测到基米已从 {DISPLAY_VERSION_BY_RELEASE.get(prev_rel, prev_rel)} 更新至 {ctx['gameVersion']} 并重置了姿态登记表 config.toml，"
+                        if hajimi_updated
+                        else "检测到基米更新重置了姿态登记表 config.toml，"
+                    )
+                    extra_peers = (
+                        f"（含另外 {len(unregistered_peers)} 套已装自制皮肤的姿态登记）"
+                        if unregistered_peers
+                        else ""
+                    )
+                    ctx["message"] = (
+                        f"{upd_prefix}外观、表情与语音文件完好。点击「修复」即可秒速恢复姿态登记{extra_peers}，无需重新导入外观。"
+                    )
+                else:
+                    ctx["message"] = "检测到部分受管文件缺失或校验不符，点击「修复」即可按签名包校验并还原。"
         elif voice_needs_install:
             ctx["canInstall"] = True
             ctx["canRepair"] = False
@@ -1545,8 +1708,9 @@ def analyze(
             ctx["canInstall"] = False
             ctx["canRepair"] = False
             ctx["status"] = "已安装"
+            compat_tail = "（新版本兼容模式核验通过）" if ctx["runtimeMode"] != "full" else ""
             ctx["message"] = (
-                f"「{PRODUCT}」v{manifest['version']} 已完整安装于第 {slot + 1} 格（{model}），全部受管文件校验通过。"
+                f"「{PRODUCT}」v{manifest['version']} 已完整安装于第 {slot + 1} 格（{model}），全部受管文件校验通过{compat_tail}。"
                 "当前为离线管理模式，如需新版请选择 .ccpack 离线更新包。"
             )
 
@@ -1909,51 +2073,73 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
 
     # 1. Skin staging if needed
     existing_rows = list(ctx["userSkinsRows"])
+    skin_staged = False
     if ctx["needsSkinStage"]:
-        if ctx["gameDir"] is None:
-            raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
-        logs.append(f"在隔离目录执行第 {target_slot + 1} 格（{model}）原生导入与哈希核对…")
-        staged_files, new_row = stage_skin_import(
-            app=app,
-            import_dll_name=ctx["importDllName"],
-            game_dir=ctx["gameDir"],
-            pack_path=pack_path,
-            manifest=manifest,
-            target_slot=target_slot,
-        )
-        # Safety check: if existing material file exists with different hash and referenced by other skins, refuse
-        other_rows = [r for r in existing_rows if r["slot"] != target_slot]
-        for m in skin_meta.get("materials", []):
-            rel = f"Skins/_user/materials/{m['key']}.matbin"
-            mp = data_dir / rel
-            if mp.is_file() and sha256_file(mp) != m["sha256"]:
-                used_by_other = any(
-                    om.get("key") == m["key"] for r in other_rows for om in r.get("materials", [])
-                )
-                if used_by_other:
-                    raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
+        if ctx["runtimeMode"] != "full":
+            if action == "repair" and (ctx["needsPoseWrite"] or ctx.get("unregisteredPeers")):
+                logs.append("新版本兼容模式：保留现有外观文件，仅恢复姿态登记与语音配置。")
+            else:
+                raise ManagerError(f"当前基米 {ctx['gameVersion']} 尚未收录导入模块，无法执行模型重导入。")
+        else:
+            if ctx["gameDir"] is None:
+                raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
+            logs.append(f"在隔离目录执行第 {target_slot + 1} 格（{model}）原生导入与哈希核对…")
+            staged_files, new_row = stage_skin_import(
+                app=app,
+                import_dll_name=ctx["importDllName"],
+                game_dir=ctx["gameDir"],
+                pack_path=pack_path,
+                manifest=manifest,
+                target_slot=target_slot,
+            )
+            # Safety check: if existing material file exists with different hash and referenced by other skins, refuse
+            other_rows = [r for r in existing_rows if r["slot"] != target_slot]
+            for m in skin_meta.get("materials", []):
+                rel = f"Skins/_user/materials/{m['key']}.matbin"
+                mp = data_dir / rel
+                if mp.is_file() and sha256_file(mp) != m["sha256"]:
+                    used_by_other = any(
+                        om.get("key") == m["key"] for r in other_rows for om in r.get("materials", [])
+                    )
+                    if used_by_other:
+                        raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
 
-        data_ops.update(staged_files)
-        updated_rows = [*other_rows, new_row]
-        data_ops["Skins/_user/user-skins.json"] = encode_user_skins(updated_rows)
-        logs.append(f"第 {target_slot + 1} 格（{model}）8 个部件、材质与表情文件全部通过签名校验。")
+            data_ops.update(staged_files)
+            updated_rows = [*other_rows, new_row]
+            data_ops["Skins/_user/user-skins.json"] = encode_user_skins(updated_rows)
+            skin_staged = True
+            logs.append(f"第 {target_slot + 1} 格（{model}）8 个部件、材质与表情文件全部通过签名校验。")
     else:
         logs.append(f"第 {target_slot + 1} 格（{model}）外观与表情文件均已完整，跳过重复写入。")
 
-    # 2. Pose profile + config.toml if needed
+    # 2. Pose profile + config.toml (including recovering other installed custom skins' wiped config.toml entries!)
     pose_rel = f"Runtime/Native/SponsorPose/pose-retarget/{pose_meta['file']}"
     cfg_rel = "Runtime/Native/SponsorPose/pose-retarget/config.toml"
     with zipfile.ZipFile(pack_path, "r") as z:
         pose_bytes = build_pose_bytes(z.read(pose_meta["templateFile"]), target_slot)
     pose_sha = sha256_bytes(pose_bytes)
+    cur_cfg_bytes = (data_dir / cfg_rel).read_bytes()
+    cfg_changed = False
     if ctx["needsPoseWrite"]:
         data_ops[pose_rel] = pose_bytes
-        orig_cfg_bytes = (data_dir / cfg_rel).read_bytes()
-        data_ops[cfg_rel] = update_config_toml_bytes(orig_cfg_bytes, pose_meta["file"], pose_sha)
+        cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, pose_meta["file"], pose_sha)
+        cfg_changed = True
         logs.append(f"已准备姿态配置 {pose_meta['file']}（绑定 {model} 全部 10 名英雄）并保留原有其他配置。")
     else:
         pose_sha = sha256_file(data_dir / pose_rel)
-        logs.append("姿态配置与 config.toml 已一致，保持原样。")
+        logs.append("CC皮肤姿态配置与 config.toml 已一致，保持原样。")
+
+    peers = ctx.get("unregisteredPeers") or []
+    if peers:
+        for peer in peers:
+            cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, peer["file"], peer["sha256"])
+            cfg_changed = True
+        logs.append(
+            f"已同步补登另外 {len(peers)} 套已装自制皮肤的姿态配置："
+            + "、".join(f"{p['skinName']}({p['file']})" for p in peers)
+        )
+    if cfg_changed:
+        data_ops[cfg_rel] = cur_cfg_bytes
 
     # 3. Voice + icon if requested
     voice_rel = f"Skins/_voices/{voice_meta['nrvoiceName']}"
@@ -1989,12 +2175,19 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
 
     # Build receipt
     expected_slot = skin_meta["slots"][str(target_slot)]
+    receipt_version = (
+        manifest["version"]
+        if (skin_staged or not ctx["needsSkinStage"])
+        else (ctx["receipt"].get("version", manifest["version"]) if ctx["receipt"] else ctx["installedVersion"])
+    )
     receipt = {
         "schema": "CCSkin.Receipt.v1",
         "product": PRODUCT,
         "id": PACK_ID,
         "app": str(app),
-        "version": manifest["version"],
+        "releaseId": ctx["releaseId"],
+        "launcherVersion": ctx["launcherVersion"],
+        "version": receipt_version,
         "variant": manifest.get("variant", "glow-switch"),
         "packSha256": ctx["packSha256"],
         "slot": target_slot,
@@ -2016,6 +2209,8 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
         if action == "repair"
         else f"已完成「{PRODUCT}」v{manifest['version']} 的安装 / 更新（第 {target_slot + 1} 格 · {model}）。"
     )
+    if peers:
+        msg += f"同时已恢复另外 {len(peers)} 套自制皮肤的姿态登记。"
     if ctx["needsVoiceWrite"]:
         msg += f"如需启用日语语音，请进游戏衣柜手选「{PRODUCT}」。"
     return {
