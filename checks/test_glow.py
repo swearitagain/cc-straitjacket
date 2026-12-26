@@ -1,13 +1,14 @@
 """Synthetic unit tests, no game files or external executables required."""
 
 import sys
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from glow import compact, select_rubies, inspect_material, make_material
+from glow import inspect_material, make_material
+from glow_mesh import compact, select_rubies
 from mesh_io import dt
 
 

@@ -3,43 +3,31 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 import math
-from pathlib import Path
 import shutil
 import struct
 import tempfile
 import zipfile
-
-import numpy as np
+from pathlib import Path
 
 import nr_skin_core as core
-from mesh_io import j, meshes, name
+from glow_mesh import (
+    CHANNELS,
+    MATERIAL,
+    ORDER,
+    RUBY_TRIANGLES,
+    SHADER,
+    digest,
+    require,
+    write_part,
+)
+from glow_switch import skin_note, write_switch_part
+from mesh_io import name
 from paths import BIN, BUILD, DIST, FLVER_BUILD_EXE, REF_UNPACKED, WITCHY_EXE
 
-# U bands in the ornament atlas are gold, silver, ruby, and leather, in that order.
-MATERIAL = "CCS3_CrimsonGlow"
-SHADER = "C[AMSN]_Glow"
-RUBY_TRIANGLES = {"hd": 60, "bd": 76}
-ORDER = ("hd", "bd", "am", "lg")
-CHANNELS = {
-    "C_AMSN__Glow_snp_Texture2D_2_AlbedoMap_0": "CCS3_Orn_D.tif",
-    "C_AMSN__Glow_snp_Texture2D_0_MetallicMap_0": "CCS3_Orn_M.tif",
-    "C_AMSN__Glow_snp_Texture2D_7_NormalMap_4": "CCS3_Orn_N.tif",
-    "C_AMSN__Glow_snp_Texture2D_1_EmissiveMap": "CCS3_Orn_E.tif",
-}
 GENERATOR_SHA256 = "478634cebaa76884b972e71218c2b2d984e57cfc99917b5c915d147307d103f0"
-
-
-def require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
-
-
-def digest(p: Path):
-    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def text_at(raw, index):
@@ -129,63 +117,8 @@ def make_material(work, strength, halo):
     return path
 
 
-def select_rubies(vertices, triangles):
-    u = vertices["uv"][:, 0]
-    require(np.isfinite(u).all(), "Non-finite U")
-    inlay = (u >= 0.50) & (u < 0.75)
-    region = inlay[triangles]
-    require(np.array_equal(region.any(1), region.all(1)), "A triangle crosses the inlay boundary")
-    selected = region.all(1)
-    require(selected.any() and not selected.all(), "Missing or unbounded inlay")
-    return selected
-
-
-def compact(vertices, triangles):
-    original, reverse = np.unique(triangles.ravel(), return_inverse=True)
-    indices = reverse.astype("<u4").reshape(-1, 3)
-    require(np.array_equal(original[indices], triangles), "Reindexing changed triangle membership")
-    return vertices[original], indices
-
-
-def write_part(part, build, target):
-    spec = j(build / "build" / (part + "_spec_full.json"))
-    old_meshes = list(meshes(build / "export", part))
-    require(len(old_meshes) == len(spec["meshes"]), "Mesh order mismatch")
-    (index,) = [i for i, (mat, _, _) in enumerate(old_meshes) if mat == "CCS3_Ornament"]
-    _, v, t = old_meshes[index]
-    selected = select_rubies(v, t)
-    count = int(selected.sum())
-    require(count == RUBY_TRIANGLES[part], f"Unexpected {part} inlay size")
-    original = spec["materials"][spec["meshes"][index]["material_index"]]
-    channels = [copy.deepcopy(tx) for tx in original["textures"] if tx["type"] in CHANNELS]
-    require(len(channels) == 4 and {x["type"]: x["path"] for x in channels} == CHANNELS, "Invalid atlas")
-    spec["materials"].append(dict(name=MATERIAL, mtd=MATERIAL + ".matxml", textures=channels))
-    other, faces = compact(v, t[~selected])
-    gems, facets = compact(v, t[selected])
-    require(len(gems) + len(other) == len(v), "A vertex belongs to more than one material")
-    old_meshes[index] = (original["name"], other, faces)
-    old_meshes.append((MATERIAL, gems, facets))
-    spec["meshes"][index].update(vert_count=len(other), idx_count=faces.size)
-    spec["meshes"].append(
-        dict(
-            material_index=len(spec["materials"]) - 1,
-            vert_count=len(gems),
-            idx_count=facets.size,
-            cull_backfaces=False,
-        )
-    )
-    spec_path = target / (part + "_spec.json")
-    geom = target / (part + "_geom.bin")
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
-    with geom.open("wb") as fp:
-        for _, vv, tt in old_meshes:
-            fp.write(vv.tobytes())
-            fp.write(tt.tobytes())
-    return spec_path, geom, count
-
-
-def generate_part(part, build, stage):
-    spec, geom, count = write_part(part, build, stage)
+def generate_part(part, build, stage, *, writer=write_part, glowing=True):
+    spec, geom, count = writer(part, build, stage)
     stem = part + "_m_7163"
     upper = stem.upper()
     filename = stem + ".partsbnd.dcx"
@@ -211,23 +144,34 @@ def generate_part(part, build, stage):
         )
     require(digest(unpacked / mesh) == digest(bnd / mesh), "Packed mesh mismatch")
     log = core.run_cmd([str(core.FLVER_INSPECT_EXE), str(unpacked / mesh)])
-    require(log.count("MTD=" + MATERIAL + ".matxml") == 1, "Expected a single ruby material")
-    for k, v in CHANNELS.items():
-        require("Tex Type=" + k + " Path=" + v in log, "Missing material channel " + k)
-    return packed, dict(
-        triangles=count,
-        flver=digest(unpacked / mesh),
-        tpf=digest(unpacked / (upper + ".tpf")),
-        anibnd=digest(unpacked / (upper + ".anibnd")),
-    )
+    require(log.count("MTD=" + MATERIAL + ".matxml") == int(glowing), "Unexpected ruby material count")
+    if glowing:
+        for k, v in CHANNELS.items():
+            require("Tex Type=" + k + " Path=" + v in log, "Missing material channel " + k)
+    return packed, {
+        "triangles": count,
+        "flver": digest(unpacked / mesh),
+        "tpf": digest(unpacked / (upper + ".tpf")),
+        "anibnd": digest(unpacked / (upper + ".anibnd")),
+    }
 
 
-def create(strength=0.055, halo=0.36):
+def add_entry(archive, member, raw):
+    # Do not let the wall clock or OS change otherwise identical distribution files.
+    info = zipfile.ZipInfo(member, (1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    archive.writestr(info, raw, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+
+
+def create(strength=None, halo=None, *, switch=False):
+    strength = strength if strength is not None else (0.20 if switch else 0.23)
+    halo = halo if halo is not None else (1.25 if switch else 1.40)
     build = BUILD / "revised"
     seed = DIST / (name + ".zip")
     profile = DIST / (name + ".json")
     require(digest(profile) == digest(build / "candidate.json"), "Run rebuild.py --package first")
-    output = DIST / "glow"
+    output = DIST / ("glow-switch" if switch else "glow")
     output.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="glow-", dir=BUILD) as tmp:
         work = Path(tmp)
@@ -251,15 +195,23 @@ def create(strength=0.055, halo=0.36):
                     hashlib.sha256(base.read("parts/" + f)).hexdigest() == digest(old), "Stale baseline DCX"
                 )
                 src = old
-                if part in RUBY_TRIANGLES:
+                if switch and part in ("am", "bd"):
+                    src, audit["parts"][part] = generate_part(
+                        part, build, work, writer=write_switch_part, glowing=part == "am"
+                    )
+                elif not switch and part in RUBY_TRIANGLES:
                     src, audit["parts"][part] = generate_part(part, build, work)
                 else:
                     audit["parts"][part] = {"unchanged": True}
                 audit["parts"][part]["sha256"] = digest(src)
-                z.writestr("parts/" + f, src.read_bytes())
-            z.writestr("material/" + mat.name, mat.read_bytes())
+                add_entry(z, "parts/" + f, src.read_bytes())
+            add_entry(z, "material/" + mat.name, mat.read_bytes())
+            if switch:
+                note = skin_note()
+                audit["switch"] = hashlib.sha256(note).hexdigest()
+                add_entry(z, "skin.json", note)
         with zipfile.ZipFile(bundle) as z:
-            require(len(z.namelist()) == 5 and z.testzip() is None, "Invalid workshop ZIP")
+            require(len(z.namelist()) == 5 + int(switch) and z.testzip() is None, "Invalid workshop ZIP")
         audit["zip"] = digest(bundle)
         for p in [bundle, profile]:
             temp = output / (p.name + ".tmp")
@@ -271,7 +223,10 @@ def create(strength=0.055, halo=0.36):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--strength", type=float, default=0.055)
-    cli.add_argument("--halo", type=float, default=0.36)
+    cli.add_argument(
+        "--switch", action="store_true", help="Also allow in-game on/off using a removable layer"
+    )
+    cli.add_argument("--strength", type=float)
+    cli.add_argument("--halo", type=float)
     args = cli.parse_args()
-    create(args.strength, args.halo)
+    create(args.strength, args.halo, switch=args.switch)

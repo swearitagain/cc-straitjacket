@@ -1,69 +1,59 @@
-# C.C. 白色拘束服
+# CC皮肤 · 全套制作、校验与安装管理工具链
 
-《艾尔登法环 黑夜君临》基米整合包的单套皮肤构建源码，适配 2.8.2 测试版 8。项目覆盖 Blender 整理、服饰与头发蒙皮、次级运动、材质贴图、四件封包和回读检查。
+《艾尔登法环 黑夜君临》基米整合包（`2.8.2 beta8` / `2.8.2 beta9`，启动器 `1.3.3` / `1.3.4`）的 **CC皮肤** 完整构建与管理源码仓库。覆盖角色模型与物理构建、红宝石光晕独立开关、16 组动态面部表情、独立远景贴图压缩、`NRVOICE1` 语音编解码、正交渲染头像以及离线签名安装管理器。
 
-本仓库仅发布代码。原始角色资源、游戏与模组文件、参考材质、个人存档、实机截图及第三方程序均需自行在本地准备。请只使用有权使用的素材。
+> **合规与素材声明**：本仓库及公开 Release **仅发布原创源码与不含第三方素材的纯程序框架**。原始角色模型、贴图、配音素材、游戏本体与整合包运行库、个人存档、以及本地 RSA 签名私钥（`.local/pack-signing.xml`）均受 `.gitignore` 忽略，需在本地自行准备合法授权素材后构建。
 
-## 衣柜光晕
+## 仓库结构
 
-在白衣版的发夹与领章上使用工坊支持的自发光材质。只拆出饰件图集里红宝石所在的 60 和 76 个三角面，沿用原贴图。脸、眼睛、头发、皮肤和衣料继续使用原有着色器。手、腿的封包和姿态模板无需更换版本。
-
-先完成下文的基线构建和检查，再把工坊的 [make_matbin.py](https://github.com/aa903061825/NightreignModSource/blob/d191fb9f131056ea28b892f8f62c20821ed12426/workshop/tools/make_matbin.py) 原文件保存至 `.local/bin/make_matbin.py`。请保留原始换行，生成前会核对脚本 SHA-256。
-
-```powershell
-python src/glow.py
-python checks/verify_glow.py
-python -m unittest discover -s checks -p "test_*.py" -v
-```
-
-使用 **`dist/glow/CC_Straitjacket.zip`** 导入，配套模板在同一目录。该包有四个部件及一份 `material/CCS3_CrimsonGlow.matbin`。默认自发光强度 0.055、光晕 0.36，可用 `--strength` 和 `--halo` 调整构建参数。材质的四个采样器与 FLVER 都引用同一张饰件图集的对应通道。
-
-在「自制」中穿上白衣版，打开「调整」，将列表向上滚到「光照」。保持亮度不变，依次检查光晕 0%、原样和 200%。[工坊制作说明](https://github.com/aa903061825/NightreignModSource/blob/d191fb9f131056ea28b892f8f62c20821ed12426/workshop/README.md) 说明了材质文件的布局。
-
-### 区分导入、控件和渲染
-
-1. 查看启动器导入的记录是否自动出现 `glow = true`，核实 `USER_MATERIALS` 已就绪。不要手改登记表。
-2. 在同一角色、同一镜头下调整滑条，观察发夹与领章。姿态日志中的 `SKIN_LIGHT_LOOK` 会给出衣柜传入的倍率。
-3. 可用 `python checks/light_log.py <日志路径> --model 7906` 查看倍率和绘制计数。换成自己的实际型号。各档建议保持超过两次统计间隔。`lit_draws` 是整进程累计值，需与同一时段截图一起核实。若出现 `SKIN_LIGHT_HEAP_OFF reason=top_in_use` 且 `no_heap` 递增、`lit_draws` 不动，说明渲染环节没有应用光照，单凭滑条和登记不能判断画面已改变。
-
-## 项目结构
-
-| 位置 | 用途 |
+| 目录 | 职责 |
 | --- | --- |
-| `src/build_cc_straitjacket_master.py` | 在 Blender 中生成白衣母版，烘焙 AO 并准备贴图 |
-| `src/rebuild.py` | 从母版复建动作修订版，用 `--package` 输出四件和姿态模板 |
-| `src/tailor.py`、`retouch.py`、`finish.py`、`soft_hair.py` | 高领、袖口、胸带、后发分层和蒙皮 |
-| `tools/` | FLVER 写入与读取、挂点检查、Windows 编译脚本 |
-| `checks/` | 骨架一致性、前倾、衣领、头发和四肢的几何检查 |
+| `src/`、`tools/`、`checks/` | Blender 母版构建、蒙皮与 280 骨/129 物理骨次级运动、红宝石自发光与衣柜可拆开关（`glow_switch.py`）、FLVER/HKX 封包与几何回读单元测试 |
+| [expression/](expression/README.md) | 16 组面部形变键（含闭眼不露白几何修正 `refine.py` 与多角度深度校验 `depth.py`）、`face.glb` 导出与网格预览 |
+| [lod/](lod/README.md) | 基于 BC7 mip 裁切生成独立 `_l.partsbnd.dcx` 远景件（保持拓扑、蒙皮、挂点与表情顶点序不变，远景体积缩减约 75%） |
+| [voice/](voice/README.md) | 通用 `NRVOICE1` 48 kHz 单声道 Opus 语音包编解码与逐条目校验库 |
+| [portrait/](portrait/README.md) | 离线正交投影头像渲染器（生成 64～512 像素深底/透明头像，供管理器与语音列表使用）与试听预览页组装脚本 |
+| [manager/](manager/README.md) | **CC皮肤安装管理器**（C# WinForms 高 DPI 界面 + Python 3.14 后端 + `.NET` 隔离导入桥接），支持 RSA-3072 签名 `.ccpack` 离线更新、启动器/运行库解耦校验、全 30 槽位适配、单文件损坏修复、共享材质保留卸载与防漂移备份撤销 |
 
-## 本地准备
+## 核心特性（v1.0.0）
 
-在 Windows 上使用 Python 3.11 或更高版本、Blender 4.2 LTS 和 .NET Framework 4.8。主构建脚本使用 NumPy 和 SciPy。编译时将兼容的 SoulsFormats 及其依赖放到 `.local/bin/`，包括 System.Numerics.Vectors、System.Text.Encoding.CodePages、System.Buffers、System.Memory 和 System.Runtime.CompilerServices.Unsafe。
+- **全口径统一为「CC皮肤」**：外观显示名、语音包头、渲染头像、安装管理器、试听页与文档全面统一，便于后续继续扩展多套服装；自动识别历史旧名（`CC_Straitjacket` / `CC拘束服` / `C.C.·日语`）并沿用原槽位原地升级。
+- **红宝石光晕独立开关**：将发夹与领章红宝石拆至独立可切换层，保留原版手臂与袖子；衣柜开关重启持久保留。
+- **动态表情与闭眼精修**：16 组形变键、14 类动作情景及自动眨眼，姿态配置内建 `"facial": {"enabled": true}` 原生开关，经多角度深度与实机验证无外眼角露白。
+- **独立远景优化**：自动生成压缩 `_l` 远景件（约 12.1 MiB），近景四件与所有骨架/表情顶点序保持原样。
+- **离线签名安装管理（`manager/`）**：
+  - 逐项核对 `.ccpack` RSA-3072 签名与载荷哈希、启动器（`1.3.3` / `1.3.4`）与整合包运行时（`beta8` / `beta9`）核心 DLL 哈希、8 个部件、表情文件、姿态配置与 `config.toml`、语音包及图标；
+  - 写入前自动备份至游戏 `Data` 目录外，写后逐字节复核；外部变更后自动锁定撤销防覆盖其他模组；
+  - 完整 14 项隔离自动化测试（覆盖全新安装、旧版原地升级、启动器 1.3.4 + beta8 混合环境、30 槽与满槽拦截、离线升级/禁降级/4 类篡改拒签、4 类损坏修复、语音补装与冲突拦截、穿戴卸载拦截、共享材质保留及 C# 界面联调）。
 
-以下路径均相对于仓库根目录，`.local/` 和 `build/` 受 Git 忽略。
+## 模型与光晕构建
 
-- 将同版本参考的 `Hiro-7800.json` 放入 `.local/refs/`。放入从合法本地参考包解出的四个 `{hd,bd,am,lg}_m_7800-partsbnd-dcx/` 目录，保留各自的 FLVER 和 BD 内层的 `BD_M_7800-anibnd-wanibnd/skeleton.hkx`。
-- 工具路径见 [paths.py](src/paths.py)。可用环境变量或 `.local/paths.json` 指定 `CC_TEXCONV`、`CC_WITCHY`、`CC_HAVOK`、`CC_PYTHON` 和 `CC_SKIN_TOOL`。分别指向 DirectXTex、WitchyBND、HavokToolset、Python 和 hajimi-skin-maker 的 `skin_tool.py`。未配置时在 `.local/bin/` 查找。
-- 从头制作时需要 `.local/model/player_354_3_c.dae` 及 `.local/inputs/` 中准备好的 PNG。身体使用 `qm3_body_{d,m,n,na,ns}_2x.png`，头发使用 `qm_hair_{d,n,ns,mask}_2x.png`，眼睛、脸、皮肤使用 `qm_eye_do_4x.png`、`qm_face_d_4x.png` 和 `qm_skin_d_4x.png`。
-
-## 构建与核验
-
-在项目根目录运行。已有 248 骨母版导出、DDS 缓存、回读记录及 `.local/seed/CC_Straitjacket.json` 时可跳过 Blender 那一行。母版与修订版分开保存。重建会刷新对应输出目录。
+在 Windows 上使用 Python 3.11+、Blender 4.2 LTS 与 .NET Framework 4.8。编译本地 FLVER 工具前，请将兼容的 `SoulsFormats.dll` 及其依赖放到 `.local/bin/`，并按 [paths.py](src/paths.py) 配置工具路径。
 
 ```powershell
 python -m pip install -r requirements.txt
 .\tools\build.ps1
 blender --background --factory-startup --python-exit-code 1 --python src/build_cc_straitjacket_master.py
 python src/rebuild.py --package
-python checks/verify_build.py
-python checks/pose_test.py .local/seed/CC_Straitjacket.json dist/CC_Straitjacket.json --require-improvement
-python checks/intersection.py build/revised/export --profile dist/CC_Straitjacket.json
-python checks/collar_test.py build/revised/export --profile dist/CC_Straitjacket.json --stress
-python checks/limb_test.py build/revised/export --profile dist/CC_Straitjacket.json
+python src/glow.py
+python src/glow_switch.py
+python -m unittest discover -s checks -p "test_*.py" -v
 ```
 
-`dist/CC_Straitjacket.zip` 为启动器四件包，源型号 7163。`dist/CC_Straitjacket.json` 为单独的姿态模板，导入后按实际分配的型号登记。不要将别人的本机槽号或配置表复制到自己的安装目录。
+其余子模块构建与复现步骤见各自目录文档：[expression/README.md](expression/README.md)、[lod/README.md](lod/README.md)、[portrait/README.md](portrait/README.md)、[manager/README.md](manager/README.md)。
 
-当前基线为 280 骨、35 条物理链、129 个物理节点、35 个胶囊碰撞体和 44 个装备挂点。将已知可用的 ZIP 与模板放到 `.local/verification/` 后，运行 `python checks/verify_build.py --compare .local/verification` 可比较每件内容及模板，忽略 ZIP 日期。
+## 管理器本地打包与测试
 
-几何检查使用绑定姿势或指定的游戏矩阵快照。它不能证明所有动作无穿模。建议在训练场复测执行者腰侧武器、隐士领口、铁眼拉弓、转身和落地动作。
+```powershell
+# 1. 编译 Bridge.exe（自动在 .local/pack-signing.xml 生成本机 RSA-3072 密钥）与 Import8/9.dll
+.\manager\src\compile.ps1
+
+# 2. 编译高 DPI 图形界面（可选 -Portrait 指定本地 256x256 渲染头像）
+.\manager\ui\build.ps1 -Output .\manager\dist\CC皮肤
+
+# 3. 签发本地离线包 .ccpack 并运行全套隔离测试
+python -B -X utf8 .\manager\src\pack.py
+python -B -X utf8 .\manager\tests\test_manager.py
+```
+
+请务必妥善保管本地 `.local/pack-signing.xml` 私钥，切勿上传至任何公开仓库或分发包。

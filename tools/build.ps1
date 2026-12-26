@@ -9,7 +9,7 @@ $refs = @(
     "/r:$bin\System.Text.Encoding.CodePages.dll",
     "/r:$bin\SoulsFormats.dll"
 )
-foreach ($name in @("cc_flver_build", "nr_flver_inspect", "mount")) {
+foreach ($name in @("cc_flver_build", "nr_flver_inspect", "mount", "verify_layer")) {
     & $csc /nologo @refs "/out:$bin\$name.exe" "$PSScriptRoot\$name.cs"
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed for $name" }
     Copy-Item -LiteralPath "$PSScriptRoot\app.config" -Destination "$bin\$name.exe.config" -Force

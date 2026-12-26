@@ -1,18 +1,29 @@
-# Keep local materials, project outputs and game state out of source control.
+# Keep local materials, signing keys, game/mod files, and generated outputs out of source control.
 .local/
 build/
 dist/
 artifacts/
 out/
+lab/
+assets/
+proof/
+scratch/
 __pycache__/
 .venv/
 *.py[cod]
 *.log
 *.zip
 *.7z
+*.ccpack
+*.nrvoice
+*.wav
+*.mp3
+*.ogg
+*.opus
 *.exe
 *.dll
 *.pdb
+*.ico
 *.dcx
 *.hkx
 *.flver
@@ -28,9 +39,12 @@ __pycache__/
 *.pmx
 *.jpg
 *.png
+*.webp
 *.mp4
+*.html
 *.json
 *.toml
+!manager/src/versions.json
 .env*
 .vscode/
 .idea/
