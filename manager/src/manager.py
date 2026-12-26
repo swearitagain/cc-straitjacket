@@ -1153,7 +1153,12 @@ def analyze(
 
     our_row = our_matches[0] if len(our_matches) == 1 and not ctx["hasConflict"] else None
     ctx["ourRow"] = our_row
-    # If receipt exists but user completely removed skin, parts, face, pose, and voice externally, treat as fresh absent
+
+    # Evaluate voice before receipt pruning so voice_info is always initialized
+    voice_info = scan_voices(data_dir, voice_meta, receipt)
+    ctx["voiceInfo"] = voice_info
+
+    # If receipt exists but user completely wiped/re-extracted the modpack into the same folder, treat as fresh absent
     if our_row is None and receipt is not None:
         r_slot = receipt.get("slot")
         r_model = 7900 + r_slot if isinstance(r_slot, int) and 0 <= r_slot < 30 else None
@@ -1163,16 +1168,16 @@ def analyze(
             has_any_skin_file = any(
                 (parts_dir_chk / fn).exists() for fn in skin_meta["slots"][str(r_slot)]["files"]
             ) or (user_root / "faces" / f"{r_model}.bin").exists()
-        if not has_any_skin_file and not pose_json_path.exists() and not voice_info["managed"]:
+        has_any_voice_file = voice_info["voiceDest"].exists() or voice_info["iconDest"].exists()
+        if not has_any_skin_file and not pose_json_path.exists() and not has_any_voice_file:
             receipt = None
             ctx["receipt"] = None
+            voice_info = scan_voices(data_dir, voice_meta, None)
+            ctx["voiceInfo"] = voice_info
 
     active_slot = our_row["slot"] if our_row else (receipt.get("slot") if receipt and receipt.get("slot") not in occupied_slots else None)
     ctx["slot"] = active_slot
 
-    # Evaluate voice early so we have complete status
-    voice_info = scan_voices(data_dir, voice_meta, receipt)
-    ctx["voiceInfo"] = voice_info
     if voice_info["state"] == "conflict" and with_voice:
         ctx["hasConflict"] = True
 

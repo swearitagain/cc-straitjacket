@@ -190,7 +190,7 @@ def case_fresh(tmp: Path, beta: int) -> dict:
     assert rc == 0 and rep["ok"], rep
     rc, rep = run_mgr("check", app, state, voice=True)
     assert rc == 0 and rep["ok"] and rep["status"] == "已安装", rep
-    assert rep["installedVersion"] == "1.1.0" and rep["slot"] == "第 1 格 · 7900", rep
+    assert rep["installedVersion"] == "1.1.1" and rep["slot"] == "第 1 格 · 7900", rep
     assert not rep["canInstall"] and not rep["canRepair"] and rep["canUninstall"] and rep["canUndo"], rep
 
     us = json.loads((app / "Data/Skins/_user/user-skins.json").read_bytes())
@@ -304,7 +304,7 @@ def case_offline_upgrade(tmp: Path, v120_pack: Path) -> dict:
     v110_snap = snapshot_tree(app / "Data")
 
     rc, rep = run_mgr("check", app, state, voice=True, pack_path=v120_pack)
-    assert rc == 0 and rep["status"] == "待更新" and rep["installedVersion"] == "1.1.0" and rep["packageVersion"] == "1.2.0" and rep["canInstall"], rep
+    assert rc == 0 and rep["status"] == "待更新" and rep["installedVersion"] == "1.1.1" and rep["packageVersion"] == "1.2.0" and rep["canInstall"], rep
 
     rc, rep = run_mgr("install", app, state, voice=True, pack_path=v120_pack)
     assert rc == 0 and rep["ok"], rep
@@ -322,7 +322,7 @@ def case_offline_upgrade(tmp: Path, v120_pack: Path) -> dict:
     assert rc == 0 and rep["ok"], rep
     assert snapshot_tree(app / "Data") == v110_snap
     rc, rep = run_mgr("check", app, state, voice=True, pack_path=DEFAULT_PACK)
-    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.1.0", rep
+    assert rc == 0 and rep["status"] == "已安装" and rep["installedVersion"] == "1.1.1", rep
 
     for tamper_kind in ("manifest", "sig", "payload", "extra"):
         bad_pack = tmp / f"tampered-{tamper_kind}.ccpack"
@@ -633,6 +633,35 @@ def case_gui_probe(tmp: Path) -> dict:
     return {"case": "real_csharp_gui_probe_beta8_and_beta9", "pass": True}
 
 
+def case_reextract_same_dir_reinstall(tmp: Path) -> dict:
+    """Regression for v1.1.0 line-1166 UnboundLocalError: install skin (with & without voice),
+    wipe & re-extract a fresh Hajimi modpack into the exact same folder, verify check & reinstall succeed."""
+    for with_voice in (False, True):
+        tag = "with-voice" if with_voice else "no-voice"
+        case_dir = tmp / f"reextract-{tag}"
+        state = tmp / f"state-reextract-{tag}"
+        app = clone_host(9, case_dir)
+
+        rc, rep = run_mgr("install", app, state, voice=with_voice)
+        assert rc == 0 and rep["ok"], (tag, rep)
+        rc, rep = run_mgr("check", app, state, voice=with_voice)
+        assert rc == 0 and rep["ok"] and rep["status"] == "已安装", (tag, rep)
+
+        # Simulate user re-extracting a fresh Hajimi modpack into the exact same folder while receipt remains in state
+        shutil.rmtree(case_dir)
+        app = clone_host(9, case_dir)
+
+        rc, rep = run_mgr("check", app, state, voice=with_voice)
+        assert rc == 0 and rep["ok"] and rep["status"] == "未安装" and rep["canInstall"], (tag, rep)
+        assert rep["installedVersion"] == "未安装" and "可用第 1 格" in rep["slot"], (tag, rep)
+
+        rc, rep = run_mgr("install", app, state, voice=with_voice)
+        assert rc == 0 and rep["ok"], (tag, rep)
+        rc, rep = run_mgr("check", app, state, voice=with_voice)
+        assert rc == 0 and rep["ok"] and rep["status"] == "已安装" and rep["installedVersion"] == "1.1.1", (tag, rep)
+    return {"case": "reextract_same_dir_reinstall_no_voice_and_with_voice", "pass": True}
+
+
 def run_all() -> dict:
     t0 = time.perf_counter()
     scratch_base = LAB / "_tmp_tests"
@@ -654,6 +683,7 @@ def run_all() -> dict:
             (case_repair, (tmp,)),
             (case_voice, (tmp,)),
             (case_safety_guards, (tmp,)),
+            (case_reextract_same_dir_reinstall, (tmp,)),
             (case_future_beta10_compat_repair, (tmp,)),
             (case_beta9_recovers_other_7_custom_skins, (tmp,)),
             (case_gui_probe, (tmp,)),

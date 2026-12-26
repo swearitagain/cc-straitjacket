@@ -14,8 +14,8 @@ using System.Collections.Generic;
 
 [assembly:AssemblyTitle("CC皮肤管理器")]
 [assembly:AssemblyProduct("CC皮肤")]
-[assembly:AssemblyVersion("1.1.0.0")]
-[assembly:AssemblyFileVersion("1.1.0.0")]
+[assembly:AssemblyVersion("1.1.1.0")]
+[assembly:AssemblyFileVersion("1.1.1.0")]
 
 internal class Row {
     public string name {get;set;}
