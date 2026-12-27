@@ -1,0 +1,204 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="CC皮肤管理器"
+ Background="#13161B" Foreground="#EEF2EB" FontFamily="Microsoft YaHei UI" FontSize="14"
+ WindowStyle="None" WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
+ Width="1040" Height="706" UseLayoutRounding="True" AllowDrop="True" TextOptions.TextFormattingMode="Ideal">
+ <Window.Resources>
+  <SolidColorBrush x:Key="accent" Color="#DFEFB7"/>
+  <SolidColorBrush x:Key="muted" Color="#A9B1BA"/>
+  <Style TargetType="Button">
+   <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#E5EAE6"/>
+   <Setter Property="Background" Value="#272D34"/><Setter Property="BorderBrush" Value="#393E46"/>
+   <Setter Property="BorderThickness" Value="1"/><Setter Property="Height" Value="36"/><Setter Property="Padding" Value="15,0"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="Button">
+      <Border x:Name="box" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Background="{TemplateBinding Background}">
+       <Grid>
+        <Border x:Name="shade" CornerRadius="7" Background="Transparent" />
+        <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+       </Grid>
+      </Border>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="shade" Property="Background" Value="#18FFFFFF"/></Trigger>
+       <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="White"/></Trigger>
+       <Trigger Property="IsPressed" Value="True"><Setter TargetName="shade" Property="Background" Value="#26000000"/></Trigger>
+       <Trigger Property="IsEnabled" Value="False"><Setter TargetName="box" Property="Opacity" Value="0.38"/></Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+  <Style x:Key="plain" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/>
+   <Setter Property="Foreground" Value="#C7D0D2"/><Setter Property="Padding" Value="10,0"/><Setter Property="Height" Value="32"/>
+  </Style>
+  <Style x:Key="link" TargetType="Button" BasedOn="{StaticResource plain}">
+   <Setter Property="FontSize" Value="13"/><Setter Property="Foreground" Value="{StaticResource accent}"/>
+  </Style>
+  <Style x:Key="main" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Background" Value="#DBEDAF"/><Setter Property="BorderBrush" Value="#D7EEAA"/>
+   <Setter Property="Foreground" Value="#202916"/><Setter Property="Height" Value="46"/><Setter Property="Padding" Value="22,0"/>
+   <Setter Property="FontSize" Value="16"/><Setter Property="FontWeight" Value="DemiBold"/>
+  </Style>
+  <Style TargetType="CheckBox" x:Key="choice">
+   <Setter Property="Cursor" Value="Hand"/><Setter Property="Foreground" Value="#F4F4EF"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="CheckBox">
+      <Grid>
+       <Border x:Name="ground" Background="#1F242B" CornerRadius="13"/>
+       <ContentPresenter x:Name="layout" Opacity="0.69" />
+       <Border x:Name="edge" BorderBrush="#373F46" BorderThickness="1" CornerRadius="13"/>
+       <Border x:Name="dot" Width="21" Height="21" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,14,14,0" Background="#11161C" BorderBrush="#75838F" BorderThickness="1" CornerRadius="7">
+        <Path x:Name="tick" Data="M0,5 L4,9 12,0" Stroke="#202B1B" StrokeThickness="2.3" StrokeStartLineCap="Round" StrokeLineJoin="Round" StrokeEndLineCap="Round" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"/>
+       </Border>
+      </Grid>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsChecked" Value="True">
+        <Setter TargetName="ground" Property="Background" Value="#232C2C"/>
+        <Setter TargetName="layout" Property="Opacity" Value="1"/>
+        <Setter TargetName="tick" Property="Visibility" Value="Visible"/>
+        <Setter TargetName="dot" Property="Background" Value="#DCEDAC"/>
+        <Setter TargetName="dot" Property="BorderBrush" Value="#DCEDAC"/>
+        <Setter TargetName="edge" Property="BorderBrush" Value="#798B64"/>
+       </Trigger>
+       <Trigger Property="IsMouseOver" Value="True">
+        <Setter TargetName="layout" Property="Opacity" Value="1"/>
+        <Setter TargetName="edge" Property="BorderBrush" Value="#E4F8BA"/>
+       </Trigger>
+       <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="edge" Property="BorderBrush" Value="White"/><Setter TargetName="edge" Property="BorderThickness" Value="2"/></Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+ </Window.Resources>
+ <Viewbox Stretch="Uniform" Name="ScaleBox">
+  <Grid Width="1040" Height="706" Name="Canvas" Background="#14181E">
+   <Grid.RowDefinitions>
+    <RowDefinition Height="74"/><RowDefinition Height="62"/><RowDefinition Height="67"/>
+    <RowDefinition Height="316"/><RowDefinition Height="96"/><RowDefinition Height="91"/>
+   </Grid.RowDefinitions>
+   <Rectangle IsHitTestVisible="False" Grid.RowSpan="6">
+    <Rectangle.Fill>
+     <RadialGradientBrush Center="0.08,0" GradientOrigin="0.1,0" RadiusX=".7" RadiusY=".65">
+      <GradientStop Color="#1E292B" Offset="0"/><GradientStop Color="#001E292B" Offset="1"/>
+     </RadialGradientBrush>
+    </Rectangle.Fill>
+   </Rectangle>
+   <Grid Grid.Row="0" Name="Titlebar" Background="Transparent">
+    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="32,0,0,0">
+     <Viewbox Height="36" Width="36">
+      <Canvas Width="40" Height="40">
+       <Path Stroke="#DCEEB7" StrokeThickness="1.1" Data="M20,1 Q22,16 39,20 Q22,22 20,39 Q18,22 1,20 Q18,17 20,1Z"/>
+       <Path Fill="#E7E5BE" Data="M20,9 Q21,18 30,20 Q21,21 20,31 Q19,22 10,20 Q18,18 20,9Z"/>
+       <Path Stroke="#BFCA99" StrokeThickness="1" Data="M12,6 A16,16 0 0 0 5,14 M5,26 A16,16 0 0 0 13,34 M28,34 A16,16 0 0 0 35,26 M35,14 A16,16 0 0 0 28,6"/>
+      </Canvas>
+     </Viewbox>
+     <TextBlock Text="C.C." FontFamily="Baskerville Old Face" FontSize="33" Foreground="#EFF3DA" Margin="12,1,16,0" VerticalAlignment="Center"/>
+     <Border Width="1" Height="18" Background="#52605C" Margin="0,0,15,0"/>
+     <TextBlock Text="皮肤管理器" FontWeight="DemiBold" VerticalAlignment="Center" FontSize="18"/>
+     <TextBlock Name="Version" Text="v2.0.0" Foreground="{StaticResource muted}" Margin="10,3,0,0" VerticalAlignment="Center" FontSize="13"/>
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,21,0">
+     <Button Name="Package" Style="{StaticResource plain}" ToolTip="选择本地 .ccpack 更新包" Content="选择更新包"/>
+     <Button Name="Details" Style="{StaticResource plain}" Content="检测详情" Margin="4,0,10,0"/>
+     <Border Background="#424A4E" Width="1" Height="17" Margin="2,0,12,0"/>
+     <Button Name="Min" Style="{StaticResource plain}" Width="38" ToolTip="最小化"><Path Stroke="#BFC6CC" Data="M0,0 L12,0" StrokeThickness="1.5"/></Button>
+     <Button Name="Quit" Style="{StaticResource plain}" Width="38" ToolTip="关闭"><Path Stroke="#BFC6CC" Data="M0,0 L11,11 M11,0 L0,11" StrokeThickness="1.4"/></Button>
+    </StackPanel>
+   </Grid>
+   <Border Grid.Row="1" CornerRadius="11" Background="#1D232A" BorderBrush="#333C43" BorderThickness="1" Margin="32,0">
+    <DockPanel Margin="18,0,12,0">
+     <Path DockPanel.Dock="Left" Data="M0,1 L7,1 10,4 21,4 21,17 0,17Z M0,7 L21,7" StrokeLineJoin="Round" Stroke="#ABBAAA" StrokeThickness="1.5" VerticalAlignment="Center"/>
+     <TextBlock DockPanel.Dock="Left" VerticalAlignment="Center" Foreground="#E2E7E1" Margin="13,0,15,0" Text="基米目录"/>
+     <Button Name="Refresh" DockPanel.Dock="Right" Height="34" ToolTip="重新读取槽位和当前的安装状态" Padding="12,0">
+      <StackPanel Orientation="Horizontal"><Path Data="M12,4 A6,6 0 1 0 12,10 M12,0 L12,4 8,4" VerticalAlignment="Center" Stroke="#D4DDDA" StrokeThickness="1.4" StrokeLineJoin="Round"/><TextBlock Text="重新检测" Margin="9,0,0,0"/></StackPanel>
+     </Button>
+     <Button Name="Browse" DockPanel.Dock="Right" Style="{StaticResource link}" Content="更改" Margin="4,0,8,0"/>
+     <TextBlock Name="Game" DockPanel.Dock="Right" Text="" VerticalAlignment="Center" Foreground="#B1CBA2" Margin="10,0,4,0" FontSize="13"/>
+     <TextBox Name="Folder" Background="Transparent" BorderThickness="0" Foreground="#B7C0CA" FontSize="14" VerticalAlignment="Center" Padding="0,6" CaretBrush="White" ToolTip="可粘贴路径后按回车，或将启动器拖到这里。"/>
+    </DockPanel>
+   </Border>
+   <DockPanel Grid.Row="2" Margin="32,10,25,0" VerticalAlignment="Center">
+    <TextBlock DockPanel.Dock="Left" Text="选择衣装" FontSize="21" VerticalAlignment="Center" FontWeight="DemiBold"/>
+    <TextBlock DockPanel.Dock="Left" Name="Count" Text="已选 6 / 6" Foreground="{StaticResource muted}" VerticalAlignment="Center" Margin="15,4,0,0"/>
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+     <Button Name="All" Style="{StaticResource plain}" Content="全选"/>
+     <Button Name="Upgrades" Style="{StaticResource plain}" Content="仅待更新" Margin="3,0"/>
+     <Button Name="None" Style="{StaticResource plain}" Content="清空"/>
+    </StackPanel>
+   </DockPanel>
+   <UniformGrid Rows="2" Columns="3" Grid.Row="3" Name="Cards" Margin="26,-6,26,-6"/>
+   <Border Grid.Row="4" Margin="32,16,32,16" Background="#1E232B" BorderBrush="#303741" BorderThickness="1" CornerRadius="11">
+    <DockPanel Margin="18,0">
+     <Viewbox Width="23" Height="23" DockPanel.Dock="Left">
+      <Path Data="M1,9 V14 M6,4 V19 M11,0 V23 M16,6 V17 M21,9 V14" StrokeThickness="2.1" Stroke="#D7E9B4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+     </Viewbox>
+     <TextBlock Name="VoiceLabel" Text="日语语音" VerticalAlignment="Center" Margin="14,0,14,0" FontWeight="DemiBold" FontSize="15" DockPanel.Dock="Left"/>
+     <CheckBox Name="Voice" DockPanel.Dock="Right" IsChecked="True" VerticalAlignment="Center" Cursor="Hand" ToolTip="随选中衣装安装共用语音，关闭会保留已安装的语音">
+      <CheckBox.Template>
+       <ControlTemplate TargetType="CheckBox">
+        <Border x:Name="track" Background="#505B65" CornerRadius="16" Height="25" Width="45" Padding="3">
+         <Border x:Name="thumb" CornerRadius="15" Width="19" Height="19" Background="#F1F5EF" HorizontalAlignment="Left"/>
+        </Border>
+        <ControlTemplate.Triggers>
+         <Trigger Property="IsChecked" Value="True"><Setter TargetName="track" Property="Background" Value="#D8EBAE"/><Setter TargetName="thumb" Property="HorizontalAlignment" Value="Right"/><Setter TargetName="thumb" Property="Background" Value="#283121"/></Trigger>
+         <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="track" Property="BorderBrush" Value="White"/><Setter TargetName="track" Property="BorderThickness" Value="1"/></Trigger>
+        </ControlTemplate.Triggers>
+       </ControlTemplate>
+      </CheckBox.Template>
+     </CheckBox>
+     <TextBlock Name="VoiceHint" Text="六套共用一个语音包，安装后在衣柜选择「CC皮肤」" VerticalAlignment="Center" Foreground="{StaticResource muted}" FontSize="13"/>
+    </DockPanel>
+   </Border>
+   <Border Grid.Row="5" Background="#191E24" BorderBrush="#343B42" BorderThickness="0,1,0,0">
+    <DockPanel Margin="32,0">
+     <Button Name="Apply" DockPanel.Dock="Right" Style="{StaticResource main}" Width="184" Content="检测中…" IsEnabled="False"/>
+     <Button Name="Tools" DockPanel.Dock="Right" Content="管理  ﹀" Height="46" Width="106" Margin="12,0"/>
+     <Grid Name="Plan" VerticalAlignment="Center">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+       <Ellipse Name="Lamp" Width="8" Height="8" Fill="#DCEBAC" Margin="0,0,10,0"/>
+       <TextBlock Name="Summary" Text="正在读取衣柜…" FontSize="16" FontWeight="DemiBold" MaxWidth="625" TextTrimming="CharacterEllipsis"/>
+      </StackPanel>
+      <TextBlock Name="Hint" Grid.Row="1" TextTrimming="CharacterEllipsis" Foreground="{StaticResource muted}" FontSize="13"/>
+      <Border Grid.Row="1" Name="Meter" Background="#303940" Height="5" CornerRadius="3" Margin="0,6,0,0" Visibility="Collapsed">
+       <Border Name="Bar" Height="5" Width="1" Background="#D4E6A8" HorizontalAlignment="Left" CornerRadius="3"/>
+      </Border>
+     </Grid>
+    </DockPanel>
+   </Border>
+   <Grid Name="ToolMenu" Grid.RowSpan="6" Background="#36050A0F" Visibility="Collapsed">
+    <Border Background="#242A32" BorderBrush="#495258" BorderThickness="1" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="0,0,224,80" Padding="9" CornerRadius="12">
+     <StackPanel Width="224">
+      <Button Name="Launch" Style="{StaticResource plain}" Content="打开基米启动器" Height="40"/>
+      <Button Name="Repair" Style="{StaticResource plain}" Content="修复安装与姿态登记" Height="40"/>
+      <Button Name="Undo" Style="{StaticResource plain}" Content="撤销上一次变更" Height="40"/>
+      <Button Name="ResetPack" Style="{StaticResource plain}" Content="切回随附离线包" Height="40"/>
+      <Separator Background="#3B444B" Margin="8,4"/>
+      <Button Name="Remove" Style="{StaticResource plain}" Content="卸载所选衣装" Height="40" Foreground="#FFC1B9"/>
+     </StackPanel>
+    </Border>
+   </Grid>
+   <Border Grid.RowSpan="6" Name="Overlay" Background="#AF070A11" Visibility="Collapsed">
+    <Border Width="694" Height="542" Background="#1C222A" CornerRadius="17" BorderBrush="#434D55" BorderThickness="1" Padding="26">
+     <DockPanel>
+      <DockPanel DockPanel.Dock="Top" Margin="0,0,0,17">
+       <Button Name="Dismiss" Content="返回" DockPanel.Dock="Right"/>
+       <TextBlock Text="检测与操作记录" VerticalAlignment="Center" FontWeight="DemiBold" FontSize="20"/>
+      </DockPanel>
+      <DockPanel DockPanel.Dock="Bottom" Margin="0,20,0,0">
+       <Button Name="Copy" DockPanel.Dock="Right" Content="复制记录"/>
+       <Button Name="Verify" DockPanel.Dock="Right" Content="完整校验" Margin="0,0,10,0"/>
+       <TextBlock Name="PackHint" Foreground="{StaticResource muted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="13"/>
+      </DockPanel>
+      <TextBox Name="Log" FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="#D3DBDF" Background="#15191F" BorderThickness="0" Padding="13,10" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" IsReadOnly="True"/>
+     </DockPanel>
+    </Border>
+   </Border>
+   <Border Grid.RowSpan="6" BorderBrush="#394046" BorderThickness="1" IsHitTestVisible="False"/>
+  </Grid>
+ </Viewbox>
+</Window>

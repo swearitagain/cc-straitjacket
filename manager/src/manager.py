@@ -1,12 +1,14 @@
-"""CC皮肤 安装管理器后端（仅依赖 Python 3.14 标准库，支持隔离模式 -I）。
+"""CC皮肤 安装管理器后端（仅依赖 Python 3.14 标准库，支持隔离模式 -I，支持多套装）。
 
-动作：check / install / repair / uninstall / undo
+动作：scan / check / install / repair / uninstall / undo
 输出：stdout 最后一行固定为单行 JSON（供 CC皮肤管理器.exe 解析）。
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
+import sys
 import json
 import os
 import re
@@ -14,7 +16,6 @@ import shutil
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import tomllib
 import uuid
@@ -26,7 +27,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 PRODUCT = "CC皮肤"
 PACK_ID = "cc-skin"
-PACK_SCHEMA = "CCSkin.Pack.v1"
+PACK_SCHEMA = "CCSkin.Pack.v4"
 DEFAULT_PACK = ROOT / f"{PRODUCT}.ccpack"
 BRIDGE_EXE = ROOT / "Bridge.exe"
 
@@ -74,12 +75,7 @@ def parse_semver(ver: str) -> tuple[int, int, int] | None:
 
 def assert_no_reparse(path: Path) -> None:
     """Reject symlinks and Windows junctions / reparse points along the path."""
-    cur = path
-    checked = set()
-    for p in (cur, *cur.parents):
-        if p in checked:
-            continue
-        checked.add(p)
+    for p in (path, *path.parents):
         try:
             st = os.lstat(p)
         except FileNotFoundError:
@@ -121,22 +117,45 @@ def state_root_for(app: Path, override: str | None) -> Path:
 
 
 def running_game_processes() -> list[str]:
+    """Read only process names, without starting a separate tasklist process for each check."""
     if os.name != "nt":
         return []
-    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tasklist.exe"
-    if not exe.is_file():
-        raise ManagerError("无法调用 tasklist.exe 检查进程状态。")
-    raw = subprocess.check_output(
-        [str(exe), "/fo", "csv", "/nh"],
-        timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    text = raw.decode("mbcs", errors="replace").lower()
-    found = []
-    for name in RUNNING_TARGETS:
-        if f'"{name}"' in text:
-            found.append(name)
-    return found
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    class ProcessEntry(ct.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD),
+            ("heap", ct.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+            ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD),
+            ("exe", w.WCHAR * 260),
+        ]
+
+    api = ct.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    snapshot = api.CreateToolhelp32Snapshot
+    snapshot.argtypes, snapshot.restype = [w.DWORD, w.DWORD], w.HANDLE
+    first, following = api.Process32FirstW, api.Process32NextW
+    for func in (first, following):
+        func.argtypes, func.restype = [w.HANDLE,ct.POINTER(ProcessEntry)], w.BOOL
+    api.CloseHandle.argtypes = [w.HANDLE]
+    handle = snapshot(0x2, 0)
+    if handle == w.HANDLE(-1).value:
+        raise ManagerError("暂时无法确认游戏是否退出，请重新检测。")
+    found = set()
+    try:
+        row = ProcessEntry()
+        row.size = ct.sizeof(row)
+        valid = first(handle,ct.byref(row))
+        while valid:
+            name = row.exe.casefold()
+            if name in RUNNING_TARGETS:
+                found.add(name)
+            valid = following(handle,ct.byref(row))
+        if ct.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ManagerError("未能完整检查游戏运行状态，请重新检测。")
+    finally:
+        api.CloseHandle(handle)
+    return sorted(found)
 
 
 def check_nrvoice_bytes(raw: bytes, expected_id: int, expected_label: str) -> dict[str, Any]:
@@ -166,8 +185,28 @@ def check_nrvoice_bytes(raw: bytes, expected_id: int, expected_label: str) -> di
     return {"id": vid, "label": label, "count": count, "mediaIds": media_ids}
 
 
-def inspect_pack(pack_path: Path) -> tuple[dict[str, Any], str]:
-    """Verify .ccpack RSA-3072 signature via Bridge.exe and all payload SHA-256 hashes."""
+SHOW_PROGRESS = False
+
+
+def progress(text: str, percent: int) -> None:
+    if SHOW_PROGRESS:
+        print(json.dumps({"label":text, "percent":percent},ensure_ascii=True),file=sys.stderr,flush=True)
+
+
+def stream_module():
+    # A fixed sibling file is required even under Python's -I isolated mode.
+    path = ROOT / "cc_stream.py"
+    assert_no_reparse(path)
+    spec = importlib.util.spec_from_file_location("cc_stream", path)
+    if not path.is_file() or spec is None or spec.loader is None:
+        raise ManagerError("缺少素材还原组件，请重新解压完整安装包。")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def inspect_pack(pack_path: Path, full: bool = True) -> tuple[dict[str, Any], str]:
+    """Verify the signed manifest. A read-only scan may skip large payload bodies."""
     if not pack_path.is_file():
         raise ManagerError(f"找不到离线包：{pack_path}")
     assert_no_reparse(pack_path)
@@ -175,7 +214,7 @@ def inspect_pack(pack_path: Path) -> tuple[dict[str, Any], str]:
         raise ManagerError(f"缺少签名校验组件：{BRIDGE_EXE.name}，请保留完整管理器目录。")
     assert_no_reparse(BRIDGE_EXE)
 
-    pack_sha = sha256_file(pack_path)
+    pack_sha = sha256_file(pack_path) if full else ""
     try:
         z = zipfile.ZipFile(pack_path, "r")
     except zipfile.BadZipFile as exc:
@@ -198,6 +237,8 @@ def inspect_pack(pack_path: Path) -> tuple[dict[str, Any], str]:
         if "manifest.json" not in names or "manifest.sig" not in names:
             raise ManagerError("离线包缺少 manifest.json 或 manifest.sig，无法验证来源。")
 
+        if z.getinfo("manifest.json").file_size>8*1024**2 or z.getinfo("manifest.sig").file_size>8192:
+            raise ManagerError("签名清单长度异常。")
         manifest_bytes = z.read("manifest.json")
         sig_bytes = z.read("manifest.sig")
 
@@ -226,8 +267,9 @@ def inspect_pack(pack_path: Path) -> tuple[dict[str, Any], str]:
             raise ManagerError(f"不支持的离线包格式：{manifest.get('schema')}")
         if manifest.get("product") != PRODUCT or manifest.get("id") != PACK_ID:
             raise ManagerError(f"该离线包不属于 {PRODUCT}。")
-        if parse_semver(manifest.get("version", "")) is None:
-            raise ManagerError(f"离线包版本号格式异常：{manifest.get('version')}")
+        version = parse_semver(manifest.get("version", ""))
+        if version is None or version < (2, 0, 0):
+            raise ManagerError("请选择随新版安装器提供的 2.0 或更高版本离线包。")
 
         declared = manifest.get("files")
         if not isinstance(declared, dict) or not declared:
@@ -241,30 +283,48 @@ def inspect_pack(pack_path: Path) -> tuple[dict[str, Any], str]:
             raise ManagerError(f"离线包文件列表与签名清单不符（多余：{extra}，缺失：{missing}）。")
 
         for rel, meta in declared.items():
+            if z.getinfo(rel).file_size != meta.get("size"):
+                raise ManagerError(f"离线包文件长度不符（{rel}）。")
+            if not full and rel == "payload/library.bin":
+                continue
             raw = z.read(rel)
             if len(raw) != meta.get("size") or sha256_bytes(raw) != meta.get("sha256"):
                 raise ManagerError(f"离线包内文件哈希不符，文件已损坏：{rel}")
 
-        skin = manifest["skin"]
-        pose = manifest["pose"]
+            del raw
+        outfits = manifest.get("outfits")
+        if not isinstance(outfits, list) or not outfits:
+            raise ManagerError("离线包缺少衣装清单。")
+        seen_oids: set[str] = set()
+        for outfit in outfits:
+            oid = str(outfit.get("id", "")).strip()
+            if not oid or oid in seen_oids:
+                raise ManagerError(f"离线包套装标识无效或重复：{oid!r}")
+            seen_oids.add(oid)
+            skin = outfit["skin"]
+            pose = outfit["pose"]
+            portrait = outfit["portrait"]
+            if (skin.get("encoding") != "cc-stream-v1" or skin.get("zipFile") != "payload/library.bin"
+                    or not {"payload/library.bin", "payload/library.json"} <= declared.keys()):
+                raise ManagerError("离线包素材格式无效。")
+            if declared.get(pose["templateFile"], {}).get("sha256") != pose["templateSha256"]:
+                raise ManagerError(f"离线包套装 {oid} 姿态哈希声明不一致。")
+            if declared.get(portrait["file"], {}).get("sha256") != portrait["sha256"]:
+                raise ManagerError(f"离线包套装 {oid} 头像哈希声明不一致。")
+            if set(skin.get("slots", {}).keys()) != {str(i) for i in range(30)}:
+                raise ManagerError(f"离线包套装 {oid} 缺少完整的 30 槽校验表。")
+
         voice = manifest["voice"]
-        portrait = manifest["portrait"]
+        if voice.get("included", True):
+            if declared.get(voice["nrvoiceFile"], {}).get("sha256") != voice["nrvoiceSha256"]:
+                raise ManagerError("离线包语音哈希声明不一致。")
+            if declared.get(voice["iconFile"], {}).get("sha256") != voice["iconSha256"]:
+                raise ManagerError("离线包语音头像哈希声明不一致。")
 
-        if declared[skin["zipFile"]]["sha256"] != skin["zipSha256"]:
-            raise ManagerError("离线包外观哈希声明不一致。")
-        if declared[pose["templateFile"]]["sha256"] != pose["templateSha256"]:
-            raise ManagerError("离线包姿态哈希声明不一致。")
-        if declared[voice["nrvoiceFile"]]["sha256"] != voice["nrvoiceSha256"]:
-            raise ManagerError("离线包语音哈希声明不一致。")
-        if declared[voice["iconFile"]]["sha256"] != voice["iconSha256"]:
-            raise ManagerError("离线包头像哈希声明不一致。")
-        if declared[portrait["file"]]["sha256"] != portrait["sha256"]:
-            raise ManagerError("离线包图标哈希声明不一致。")
-
-        if set(skin.get("slots", {}).keys()) != {str(i) for i in range(30)}:
-            raise ManagerError("离线包缺少完整的 30 槽校验表。")
-
-        check_nrvoice_bytes(z.read(voice["nrvoiceFile"]), int(voice["id"]), voice["label"])
+            check_nrvoice_bytes(z.read(voice["nrvoiceFile"]), int(voice["id"]), voice["label"])
+        elif (voice != {"included": False, "id": 27163}
+              or any(n.lower().endswith(".nrvoice") for n in declared)):
+            raise ManagerError("衣装版的语音声明或文件列表异常。")
 
     return manifest, pack_sha
 
@@ -346,7 +406,6 @@ def update_config_toml_bytes(
     text = original_bytes.decode("utf-8-sig")
     newline = "\r\n" if "\r\n" in text else "\n"
 
-    # Parse blocks by splitting at each [[profiles]] header at line start
     pattern = re.compile(r"(?m)^(?=\[\[profiles\]\]\s*$)")
     starts = [m.start() for m in pattern.finditer(text)]
     if not starts:
@@ -373,12 +432,9 @@ def update_config_toml_bytes(
         raise ManagerError(f"config.toml 中存在多条重复的 {target_file} 登记，请先手工核对。")
 
     if new_sha256 is None:
-        # Remove only the [[profiles]] header and its key=value lines, keeping any unrelated comments
         if matched_indices:
             blk = blocks[matched_indices[0]]
-            kept_comments = [
-                ln for ln in blk.splitlines(keepends=True) if ln.lstrip().startswith("#")
-            ]
+            kept_comments = [ln for ln in blk.splitlines(keepends=True) if ln.lstrip().startswith("#")]
             if kept_comments:
                 blocks[matched_indices[0]] = "".join(kept_comments)
             else:
@@ -415,7 +471,6 @@ def update_config_toml_bytes(
     if has_bom:
         encoded = b"\xef\xbb\xbf" + encoded
 
-    # Sanity parse & compare unrelated profiles
     before_profiles = [
         (p.get("file"), str(p.get("sha256", "")).lower())
         for p in tomllib.loads(text).get("profiles", [])
@@ -442,16 +497,48 @@ def update_config_toml_bytes(
 
 
 def read_receipt(state_dir: Path) -> dict[str, Any] | None:
+    """Read receipt.json (auto-normalizing legacy CCSkin.Receipt.v1 into v2 multi-outfit shape)."""
     p = state_dir / "receipt.json"
     if not p.is_file():
         return None
     try:
         data = json.loads(p.read_bytes().decode("utf-8-sig"))
-        if data.get("product") == PRODUCT and data.get("id") == PACK_ID:
+        if data.get("product") != PRODUCT or data.get("id") != PACK_ID:
+            return None
+        if data.get("schema") == "CCSkin.Receipt.v2" and isinstance(data.get("outfits"), dict):
             return data
+        # The workshop release installed a single white outfit with a v1 receipt.
+        if data.get("schema") != "CCSkin.Receipt.v1":
+            return None
+        outfits: dict[str, Any] = {}
+        if isinstance(data.get("slot"), int):
+            outfits["straitjacket"] = {
+                "version": data.get("version", ""),
+                "slot": data["slot"],
+                "model": data.get("model", 7900 + data["slot"]),
+                "skinPrint": data.get("skinPrint", ""),
+                "skinFiles": data.get("skinFiles", {}),
+                "faceFile": data.get("faceFile", {}),
+                "materialFiles": data.get("materialFiles", {}),
+                "poseFile": data.get("poseFile", {}),
+            }
+        return {
+            "schema": "CCSkin.Receipt.v2",
+            "product": PRODUCT,
+            "id": PACK_ID,
+            "app": data.get("app", ""),
+            "releaseId": data.get("releaseId", ""),
+            "launcherVersion": data.get("launcherVersion"),
+            "version": data.get("version", ""),
+            "variant": data.get("variant", "glow-switch"),
+            "packSha256": data.get("packSha256", ""),
+            "outfits": outfits,
+            "voiceInstalled": bool(data.get("voiceInstalled")),
+            "voiceFiles": data.get("voiceFiles", {}),
+            "updatedAt": data.get("updatedAt", ""),
+        }
     except Exception:
         return None
-    return None
 
 
 def inspect_undo_state(app: Path, state_dir: Path) -> tuple[bool, str, Path | None, dict[str, Any] | None]:
@@ -476,10 +563,7 @@ def inspect_undo_state(app: Path, state_dir: Path) -> tuple[bool, str, Path | No
     drifted = []
     for entry in meta.get("entries", []):
         scope = entry.get("scope", "data")
-        if scope == "state":
-            target = state_dir / entry["rel"]
-        else:
-            target = data_dir / entry["rel"]
+        target = (state_dir / entry["rel"]) if scope == "state" else (data_dir / entry["rel"])
         post_sha = entry.get("post_sha256")
         if post_sha is None:
             if target.exists():
@@ -502,11 +586,68 @@ def inspect_undo_state(app: Path, state_dir: Path) -> tuple[bool, str, Path | No
     return True, f"可撤销上次「{act}」（{ts}）", bdir, meta
 
 
-def check_wardrobe_references(menu_dir: Path, model: int | None, voice_id: int) -> tuple[bool, bool]:
-    """Return (skin_in_use, voice_in_use) from WardrobePanel selections/voice-selected."""
-    skin_used = False
+def wardrobe_tips(menu_dir: Path, states: list[dict[str, Any]]) -> list[str]:
+    """Find stale or incompatible single-piece selections without changing the player's preferences."""
+    sel = menu_dir / "selections.txt"
+    if not sel.is_file():
+        return []
+    ours = {7900 + st["slot"]: st for st in states
+            if isinstance(st.get("slot"), int) and st.get("ourRow") and not st.get("hasConflict")}
+    def current(model):
+        st = ours.get(model)
+        return bool(st and st.get("poseRowState") == "正常"
+                    and st.get("skinRowState") == "正常"
+                    and set(st["ourRow"].get("parts", [])) == set(st["meta"]["skin"]["parts"]))
+    issues = []
+    try:
+        lines = sel.read_text("utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return ["未能读取衣柜搭配。游戏内请用「本套原样」恢复单件。"]
+    for row in lines:
+        cells = row.split()
+        if len(cells) < 10 or not cells[0].isdigit():
+            continue
+        try:
+            hero, base, suit, head, body, item, leg = map(int, cells[:7])
+        except ValueError:
+            continue
+        if not (0 <= hero <= 10) or suit not in ours:
+            continue
+        bad = []
+        if (head not in (-1, suit) and not (current(suit) and current(head))):
+            bad.append("头部")
+        if body not in (-1, suit):
+            bad.append("身体")
+        if item not in (-2, -1, suit) and not (current(suit) and current(item)):
+            bad.append("配件")
+        veil = ours[suit]["meta"]["id"] == "gothic_witch" and "lg" in ours[suit]["meta"]["skin"]["parts"]
+        if leg not in (-1, suit) and not (veil and leg == -2):
+            bad.append("头纱" if veil else "旧腿部")
+        if bad:
+            h = "共用外观" if hero == 10 else "英雄编号 " + str(hero)
+            issues.append(f"{h}的{ours[suit]['displayName']}有跨版本或其他单件搭配（{'、'.join(bad)}）。")
+    return list(dict.fromkeys(issues))
+
+
+def explain_wardrobe(ctx: dict[str, Any], menu_dir: Path, states: list[dict[str, Any]]):
+    issues = wardrobe_tips(menu_dir, states)
+    if issues:
+        tip = "如有缺件，用 F5 → 换装重新选整套，在「调整 → 单件替换」选「本套原样」。未改动你的搭配。"
+        ctx["items"].insert(0, {"name": "单件替换", "state": "请核对", "detail": issues[0] + tip})
+        ctx["logs"].extend(issues + [tip])
+    else:
+        ctx["items"].append({"name": "单件替换", "state": "提示",
+                             "detail": "选择「调整 → 单件替换」切换配件，手和腿随衣装切换。觉醒魔女请用「魔女头纱」隐藏头纱，头部选「本套原样」。"})
+
+
+
+
+def check_wardrobe_references(menu_dir: Path, models: list[int], voice_id: int) -> tuple[set[int], bool]:
+    """Return (equipped_models_set, voice_in_use) from WardrobePanel selections/voice-selected."""
+    used_models: set[int] = set()
     voice_used = False
     v_tokens = {str(voice_id), str(voice_id + 10)}
+    model_tokens = {str(m): m for m in models}
     vsel = menu_dir / "voice-selected.txt"
     if vsel.is_file():
         if vsel.read_text("utf-8-sig", errors="replace").strip() in v_tokens:
@@ -516,11 +657,12 @@ def check_wardrobe_references(menu_dir: Path, model: int | None, voice_id: int) 
         for line in sel.read_text("utf-8-sig", errors="replace").splitlines():
             t = line.split()
             if len(t) >= 10 and t[0].isdigit():
-                if model is not None and str(model) in t[2:7]:
-                    skin_used = True
+                for tok in t[2:7]:
+                    if tok in model_tokens:
+                        used_models.add(model_tokens[tok])
                 if t[9] in v_tokens:
                     voice_used = True
-    return skin_used, voice_used
+    return used_models, voice_used
 
 
 def is_legacy_pose_ours(pose_path: Path, expected_bone_names_sha: str, expected_internal_name: str) -> bool:
@@ -538,7 +680,21 @@ def is_legacy_pose_ours(pose_path: Path, expected_bone_names_sha: str, expected_
     if not isinstance(target, list) or not target:
         return False
     bones_sha = sha256_bytes("\n".join(str(b.get("name", "")) for b in target).encode("utf-8"))
-    return bones_sha == expected_bone_names_sha
+    if bones_sha == expected_bone_names_sha:
+        return True
+    # The published 1.1.1 white outfit predates the shared target list.
+    # Require the complete, normalized template and a valid 10-hero slot.
+    if expected_internal_name != "CC_Straitjacket":
+        return False
+    ids = obj.get("skinIds")
+    if not any(ids == slot_skin_ids(i) for i in range(30)):
+        return False
+    try:
+        raw = json.dumps(dict(obj, skinIds=[]), ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    return sha256_bytes(raw) == "f3f8a0926ddee5e258a27eb874b1559de2525c33181f81279058cceeb7114627"
 
 
 def scan_voices(
@@ -547,6 +703,8 @@ def scan_voices(
     receipt: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Inspect installed voice & voice icon and detect any conflicts with other packs."""
+    if not pack_voice.get("included",True):
+        return {"state":"external","managed":False,"detail":"衣装版保留现有语音。"}
     panel_dir = app_data / "Runtime" / "Native" / "WardrobePanel"
     menu_dir = panel_dir / "WardrobePanel"
     icons_dir = menu_dir / "icons"
@@ -571,7 +729,7 @@ def scan_voices(
         "supported": voice_supported,
         "voiceDest": v_dest,
         "iconDest": i_dest,
-        "state": "absent",  # absent | ok | legacy | corrupt | conflict | unsupported
+        "state": "absent",
         "detail": "",
         "conflicts": [],
         "managed": False,
@@ -586,7 +744,6 @@ def scan_voices(
         if d.exists():
             assert_no_reparse(d)
 
-    # Check if receipt tracks our voice files or cryptographic match proves ownership
     receipt_v_sha = (receipt or {}).get("voiceFiles", {}).get(v_name)
     receipt_i_sha = (receipt or {}).get("voiceFiles", {}).get(i_name)
     v_exists = v_dest.is_file()
@@ -600,10 +757,8 @@ def scan_voices(
         assert_no_reparse(v_dest)
         if v_sha == expected_v_sha or v_sha in legacy_v_shas or (receipt_v_sha and v_sha == receipt_v_sha):
             v_is_ours = True
-        else:
-            # Check if header has our ID & label (corrupted managed copy vs foreign)
-            if receipt and receipt.get("voiceInstalled"):
-                v_is_ours = True
+        elif receipt and receipt.get("voiceInstalled"):
+            v_is_ours = True
     if i_exists:
         assert_no_reparse(i_dest)
         if i_sha == expected_i_sha or i_sha in legacy_i_shas or (receipt_i_sha and i_sha == receipt_i_sha):
@@ -611,7 +766,6 @@ def scan_voices(
         elif receipt and receipt.get("voiceInstalled"):
             i_is_ours = True
 
-    # Scan all other voice files & icons for conflicts
     conflicts: list[str] = []
     full_count = 0
     for folder in (user_voices_dir, builtin_voices_dir):
@@ -687,7 +841,7 @@ def scan_voices(
     if v_exists and i_exists and v_sha == expected_v_sha and i_sha == expected_i_sha:
         result["state"] = "ok"
         result["managed"] = True
-        result["detail"] = f"{PRODUCT} · 日语（{pack_voice['clipCount']} 段）与渲染头像 27163.png 校验通过"
+        result["detail"] = f"{PRODUCT} · 日语（{pack_voice['clipCount']} 段，全套装共用）与渲染头像 27163.png 校验通过"
         return result
 
     if (v_exists and v_sha in legacy_v_shas) and (not i_exists or i_sha in legacy_i_shas or i_sha == expected_i_sha):
@@ -704,10 +858,9 @@ def scan_voices(
         and v_sha == receipt_v_sha
         and i_sha == receipt_i_sha
     ):
-        # Installed by an older/different version of this manager cleanly
         result["state"] = "outdated"
         result["managed"] = True
-        result["detail"] = f"已装语音版本与当前离线包不同，可随更新同步"
+        result["detail"] = "已装语音版本与当前离线包不同，可随更新同步"
         return result
 
     result["state"] = "corrupt"
@@ -725,41 +878,60 @@ def scan_voices(
     return result
 
 
+def pose_headers(directory: Path, profiles: list[dict], known: dict) -> dict:
+    """Parse each registered pose at most once, using signed lookups only for byte-identical files."""
+    headers = {}
+    for ref in profiles:
+        name = str(ref.get("file",""))
+        if not name or name in headers:
+            continue
+        path = directory / name
+        if not path.is_file():
+            continue
+        assert_no_reparse(path)
+        try:
+            raw = path.read_bytes()
+            match = known.get(sha256_bytes(raw)) if known else None
+            if match is not None:
+                headers[name] = (match[0].casefold(), set(match[1]))
+            else:
+                data = json.loads(raw.decode("utf-8-sig"))
+                headers[name] = (str(data.get("name","")).casefold(),
+                                 {n for n in data.get("skinIds",[]) if type(n) is int})
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+            continue
+    return headers
+
+
 def find_unregistered_custom_poses(
     pose_dir: Path,
     pose_cfg: dict[str, Any],
     user_rows: list[dict[str, Any]],
-    own_slot: int | None,
-    own_pose_file: str,
+    own_slots: set[int],
+    own_pose_files: set[str],
+    registered: dict,
 ) -> list[dict[str, Any]]:
     """Detect other installed custom skins whose valid pose JSONs exist on disk but were wiped from config.toml."""
     if not pose_dir.is_dir():
         return []
-    other_rows = {r["slot"]: r for r in user_rows if r["slot"] != own_slot}
+    other_rows = {r["slot"]: r for r in user_rows if r["slot"] not in own_slots}
     if not other_rows:
         return []
 
+    own_pose_cf = {fn.casefold() for fn in own_pose_files}
     reg_files = {str(p.get("file", "")).casefold() for p in pose_cfg.get("profiles", [])}
     reg_names: set[str] = set()
     reg_ids: set[int] = set()
-    for p in pose_cfg.get("profiles", []):
-        pf = pose_dir / str(p.get("file", ""))
-        if pf.is_file():
-            try:
-                obj = json.loads(pf.read_bytes().decode("utf-8-sig"))
-                reg_names.add(str(obj.get("name", "")).casefold())
-                for sid in obj.get("skinIds", []):
-                    if type(sid) is int:
-                        reg_ids.add(sid)
-            except Exception:
-                continue
+    for reg_name, sids in registered.values():
+        reg_names.add(reg_name)
+        reg_ids.update(sids)
 
     found: list[dict[str, Any]] = []
     seen_names: set[str] = set(reg_names)
     seen_ids: set[int] = set(reg_ids)
 
     for f in sorted(pose_dir.glob("*.json"), key=lambda x: x.name.casefold()):
-        if f.name.casefold() in reg_files or f.name.casefold() == own_pose_file.casefold():
+        if f.name.casefold() in reg_files or f.name.casefold() in own_pose_cf:
             continue
         if not re.fullmatch(r'[^\\/:*?"<>\x00-\x1f|\']+\.json', f.name) or f.name.startswith("."):
             continue
@@ -807,14 +979,53 @@ def find_unregistered_custom_poses(
     return found
 
 
+def _parse_selected_outfits(raw_arg: str | None, available_ids: list[str]) -> set[str]:
+    if raw_arg is None or raw_arg.strip().lower() == "all":
+        return set(available_ids)
+    cleaned = raw_arg.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return set()
+    req = [x.strip() for x in cleaned.split(",") if x.strip()]
+    avail_set = set(available_ids)
+    return {x for x in req if x in avail_set}
+
+
+def installation_state(app: Path, state: Path) -> tuple:
+    """A long import must never overwrite a wardrobe or profile list changed after inspection."""
+    paths = (
+        app / "Data/Skins/_user/user-skins.json",
+        app / "Data/Runtime/Native/SponsorPose/pose-retarget/config.toml",
+        app / "Data/Runtime/release-version.json",
+        state / "receipt.json",
+    )
+    values = []
+    for file in paths:
+        assert_no_reparse(file)
+        values.append(sha256_file(file) if file.is_file() else None)
+    return tuple(values)
+
+
+def commit_guard(ctx: dict[str, Any]) -> None:
+    app = ctx["app"]
+    if not (ctx["testIgnoreRunning"] and (app / "Data/.cc-test-lab").is_file()):
+        if running_game_processes():
+            raise ManagerError("游戏或启动器已打开，未写入。请退出后再操作。")
+    if not ctx["packSha256"] or sha256_file(ctx["packPath"]) != ctx["packSha256"]:
+        raise ManagerError("离线包已变更，未写入。请重新检测。")
+    if installation_state(app,ctx["stateDir"]) != ctx["originalState"]:
+        raise ManagerError("整合包、衣柜或姿态登记已变更，未写入。请重新检测。")
+
+
 def analyze(
     app: Path,
     pack_path: Path,
     with_voice: bool,
     state_dir: Path,
+    selected_outfits_arg: str | None = "all",
     test_ignore_running: bool = False,
+    full: bool = True,
 ) -> dict[str, Any]:
-    """Run full read-only inspection of pack, game runtime, installed files, pose, voice, and backups."""
+    """Run full read-only inspection of pack, game runtime, all outfits, pose, voice, and backups."""
     ctx: dict[str, Any] = {
         "app": app,
         "packPath": pack_path,
@@ -833,18 +1044,15 @@ def analyze(
         "gameDir": None,
         "receipt": None,
         "running": [],
-        "skinStatus": "absent",
-        "slot": None,
-        "freeSlot": None,
         "usedSlots": 0,
         "installedVersion": "未安装",
         "packageVersion": "",
-        "needsSkinStage": False,
-        "needsPoseWrite": False,
-        "needsVoiceWrite": False,
+        "outfitsState": [],
+        "selectedOutfitIds": set(),
+        "selectedOutfitsArg": selected_outfits_arg,
+        "testIgnoreRunning": test_ignore_running,
         "unregisteredPeers": [],
-        "skinCorrupt": False,
-        "poseCorrupt": False,
+        "needsVoiceWrite": False,
         "voiceInfo": None,
         "canInstall": False,
         "canRepair": False,
@@ -854,8 +1062,6 @@ def analyze(
         "undoMeta": None,
         "userSkinsDoc": None,
         "userSkinsRows": [],
-        "ourRow": None,
-        "isManaged": False,
         "hasConflict": False,
         "fatalBlock": False,
         "status": "需要处理",
@@ -868,8 +1074,9 @@ def analyze(
     assert_no_reparse(data_dir)
     receipt = read_receipt(state_dir)
     ctx["receipt"] = receipt
+    ctx["originalState"] = installation_state(app,state_dir) if full else None
 
-    # 0. Backup / undo status (always inspect so undo can work even if pack is invalid)
+    # 0. Backup / undo status
     can_undo, undo_detail, undo_dir, undo_meta = inspect_undo_state(app, state_dir)
     ctx["canUndo"] = can_undo
     ctx["undoDir"] = undo_dir
@@ -882,22 +1089,25 @@ def analyze(
         try:
             running = running_game_processes()
         except Exception as exc:
-            running = []
-            ctx["logs"].append(f"进程检测提示：{exc}")
+            raise ManagerError(f"未能确认游戏是否关闭。{exc}") from exc
     ctx["running"] = running
 
     # 2. Verify .ccpack signature and payload hashes
     try:
-        manifest, pack_sha = inspect_pack(pack_path)
+        manifest, pack_sha = inspect_pack(pack_path,full)
         ctx["manifest"] = manifest
         ctx["packSha256"] = pack_sha
+        if not manifest["voice"].get("included",True):
+            ctx["withVoice"] = with_voice = False
         ctx["packageVersion"] = manifest["version"]
+        outfits_meta = manifest["outfits"]
+        outfit_labels = " + ".join(o["label"] for o in outfits_meta)
         src_desc = "随附包" if ctx["bundled"] else pack_path.name
         ctx["items"].append(
             {
-                "name": "更新包校验",
+                "name": "离线包完整校验" if full else "离线包清单签名",
                 "state": "通过",
-                "detail": f"v{manifest['version']} · RSA-3072 签名与全部载荷哈希通过（{src_desc}）",
+                "detail": f"v{manifest['version']} · 含 {len(outfits_meta)} 套外观（{outfit_labels}）· RSA-3072 签名通过（{src_desc}）",
             }
         )
     except ManagerError as exc:
@@ -906,11 +1116,14 @@ def analyze(
         ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
         ctx["status"] = "更新包无效"
         ctx["message"] = str(exc)
-        ctx["ok"] = can_undo  # Keep OK=true only if user can still undo; else red error
+        ctx["ok"] = can_undo
         return ctx
 
+    available_ids = [o["id"] for o in outfits_meta]
+    selected_ids = _parse_selected_outfits(selected_outfits_arg, available_ids)
+    ctx["selectedOutfitIds"] = selected_ids
+
     # 3. Verify game runtime version & Launcher/Runtime DLL hashes independently
-    # (Hajimi Launcher e.g. 1.3.4 can auto-update independently of modpack content beta8/beta9)
     rel_file = data_dir / "Runtime" / "release-version.json"
     rel_info = json.loads(rel_file.read_bytes().decode("utf-8-sig"))
     release_id = str(rel_info.get("releaseId", ""))
@@ -936,7 +1149,6 @@ def analyze(
                     if sha256_file(fp) != expected_hash:
                         version_errors.append(f"整合包运行库校验不符：{Path(rel_dll).name}")
 
-        # Match launcher assemblies against any verified launcher release (1.3.3 -> Import8, 1.3.4 -> Import9)
         launcher_missing = []
         launcher_hashes: dict[str, str] = {}
         for dll_name in ("NightreignModLauncher.Core.dll", "NightreignModLauncher.Infrastructure.dll", "coreclr.dll"):
@@ -985,7 +1197,6 @@ def analyze(
     if not userskins_v2.is_file():
         version_errors.append("缺少 30 槽衣柜标记 UserSkins.v2")
 
-    # Locate gameDirectory from settings-v1.json
     settings_path = data_dir / "settings-v1.json"
     game_dir = None
     game_dir_err = None
@@ -1004,10 +1215,15 @@ def analyze(
             game_dir_err = f"读取 settings-v1.json 失败：{exc}"
     else:
         game_dir_err = "缺少 settings-v1.json（请先启动一次基米启动器绑定游戏目录）"
+    if game_dir:
+        dll = game_dir / "oo2core_9_win64.dll"
+        assert_no_reparse(dll)
+        if sha256_file(dll) != stream_module().GAME_DLL:
+            game_dir_err = "游戏压缩库版本与此离线包不匹配，请核对游戏版本及目录。"
+            game_dir = None
     ctx["gameDir"] = game_dir
 
     if version_errors:
-        # Check whether structural schemas are still compatible for cross-version pose/voice repair (e.g. beta10+)
         pose_cfg_path_probe = data_dir / "Runtime" / "Native" / "SponsorPose" / "pose-retarget" / "config.toml"
         schema_compatible = False
         if userskins_v2.is_file() and pose_cfg_path_probe.is_file():
@@ -1032,7 +1248,7 @@ def analyze(
                 "state": "待检查",
                 "detail": (
                     f"基米 {ctx['gameVersion']}（新版本兼容模式：支持检测与修复姿态登记/语音；"
-                    "如需重新导入外观部件请等待新版管理器适配）"
+                    "如需导入或重建外观部件请等待新版管理器适配）"
                 ),
             }
         )
@@ -1060,23 +1276,19 @@ def analyze(
     else:
         ctx["items"].append({"name": "运行状态", "state": "正常", "detail": "未检测到游戏或基米启动器运行"})
 
-    # 5. Inspect user-skins.json, parts, LOD, face, materials, pose-retarget
-    skin_meta = manifest["skin"]
-    pose_meta = manifest["pose"]
-    voice_meta = manifest["voice"]
-
+    # 5. Read user-skins.json, config.toml, and voice
     user_root = data_dir / "Skins" / "_user"
     user_manifest_path = user_root / "user-skins.json"
     pose_dir = data_dir / "Runtime" / "Native" / "SponsorPose" / "pose-retarget"
     config_toml_path = pose_dir / "config.toml"
-    pose_json_path = pose_dir / pose_meta["file"]
     menu_dir = data_dir / "Runtime" / "Native" / "WardrobePanel" / "WardrobePanel"
+    voice_meta = manifest["voice"]
 
     try:
         us_doc, rows = read_user_skins(user_manifest_path)
     except ManagerError as exc:
         ctx["fatalBlock"] = True
-        ctx["items"].append({"name": "高精度外观", "state": "损坏", "detail": str(exc)})
+        ctx["items"].append({"name": "外观清单", "state": "损坏", "detail": str(exc)})
         ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
         ctx["status"] = "清单异常"
         ctx["message"] = str(exc)
@@ -1087,513 +1299,572 @@ def analyze(
     ctx["userSkinsRows"] = rows
     occupied_slots = {r["slot"] for r in rows}
     ctx["usedSlots"] = len(occupied_slots)
-    free_slots = [s for s in range(30) if s not in occupied_slots]
-    ctx["freeSlot"] = free_slots[0] if free_slots else None
 
     try:
         pose_cfg = parse_pose_config(config_toml_path)
     except ManagerError as exc:
         ctx["fatalBlock"] = True
-        ctx["items"].append({"name": "姿态与物理", "state": "异常", "detail": str(exc)})
+        ctx["items"].append({"name": "姿态配置", "state": "异常", "detail": str(exc)})
         ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
         ctx["status"] = "姿态配置异常"
         ctx["message"] = str(exc)
         ctx["ok"] = can_undo
         return ctx
 
-    pose_ours_on_disk = is_legacy_pose_ours(
-        pose_json_path, pose_meta["targetBoneNamesSha256"], pose_meta["internalName"]
-    )
-    pose_disk_skin_ids: set[int] = set()
-    if pose_ours_on_disk:
-        try:
-            pose_disk_skin_ids = set(json.loads(pose_json_path.read_bytes().decode("utf-8-sig")).get("skinIds", []))
-        except Exception:
-            pose_disk_skin_ids = set()
-
-    # Classify rows in user-skins.json into our rows vs name conflicts
-    known_names = {skin_meta["name"].casefold(), *(n.casefold() for n in skin_meta.get("legacyNames", []))}
-    our_matches: list[dict[str, Any]] = []
-    stranger_conflicts: list[dict[str, Any]] = []
-    for r in rows:
-        is_print = r.get("print") == skin_meta["print"]
-        is_receipt_slot = bool(receipt and r["slot"] == receipt.get("slot") and r.get("source") == skin_meta["sourceModel"])
-        is_legacy_8pack = (
-            str(r.get("name", "")).casefold() in known_names
-            and r.get("source") == skin_meta["sourceModel"]
-            and r.get("hero") == -1
-            and pose_ours_on_disk
-            and set(slot_skin_ids(r["slot"])) <= pose_disk_skin_ids
-        )
-        if is_print or is_receipt_slot or is_legacy_8pack:
-            our_matches.append(r)
-        elif str(r.get("name", "")).casefold() in known_names:
-            stranger_conflicts.append(r)
-
-    if stranger_conflicts:
-        ctx["hasConflict"] = True
-        desc = "、".join(f"第 {r['slot'] + 1} 格（{r['model']} / {r['name']}）" for r in stranger_conflicts)
-        ctx["items"].append(
-            {
-                "name": "高精度外观",
-                "state": "冲突",
-                "detail": f"检测到同名但来源不同的皮肤（{desc}），已停止自动覆盖以保护原有外观",
-            }
-        )
-    elif len(our_matches) > 1:
-        ctx["hasConflict"] = True
-        desc = "、".join(f"第 {r['slot'] + 1} 格（{r['model']} / {r['name']}）" for r in our_matches)
-        ctx["items"].append(
-            {
-                "name": "高精度外观",
-                "state": "冲突",
-                "detail": f"同时发现多个 {PRODUCT} 条目（{desc}），请先在基米启动器移除多余副本后再管理",
-            }
-        )
-
-    our_row = our_matches[0] if len(our_matches) == 1 and not ctx["hasConflict"] else None
-    ctx["ourRow"] = our_row
-
-    # Evaluate voice before receipt pruning so voice_info is always initialized
     voice_info = scan_voices(data_dir, voice_meta, receipt)
     ctx["voiceInfo"] = voice_info
 
-    # If receipt exists but user completely wiped/re-extracted the modpack into the same folder, treat as fresh absent
-    if our_row is None and receipt is not None:
-        r_slot = receipt.get("slot")
-        r_model = 7900 + r_slot if isinstance(r_slot, int) and 0 <= r_slot < 30 else None
-        has_any_skin_file = False
-        if r_model is not None:
-            parts_dir_chk = user_root / "content" / "parts"
-            has_any_skin_file = any(
-                (parts_dir_chk / fn).exists() for fn in skin_meta["slots"][str(r_slot)]["files"]
-            ) or (user_root / "faces" / f"{r_model}.bin").exists()
-        has_any_voice_file = voice_info["voiceDest"].exists() or voice_info["iconDest"].exists()
-        if not has_any_skin_file and not pose_json_path.exists() and not has_any_voice_file:
-            receipt = None
-            ctx["receipt"] = None
-            voice_info = scan_voices(data_dir, voice_meta, None)
-            ctx["voiceInfo"] = voice_info
+    # 6. Match every outfit in manifest["outfits"] against user-skins.json (2-pass to avoid cross-outfit collision)
+    receipt_outfits = dict((receipt or {}).get("outfits", {}))
+    pose_ours_map: dict[str, bool] = {}
+    pose_ids_map: dict[str, set[int]] = {}
+    matched_rows_by_oid: dict[str, list[dict[str, Any]]] = {}
+    claimed_row_slots: set[int] = set()
 
-    active_slot = our_row["slot"] if our_row else (receipt.get("slot") if receipt and receipt.get("slot") not in occupied_slots else None)
-    ctx["slot"] = active_slot
+    for om in outfits_meta:
+        oid = om["id"]
+        sm = om["skin"]
+        pm = om["pose"]
+        p_path = pose_dir / pm["file"]
+        p_ours = is_legacy_pose_ours(p_path, pm["targetBoneNamesSha256"], pm["internalName"])
+        pose_ours_map[oid] = p_ours
+        p_ids: set[int] = set()
+        if p_ours:
+            try:
+                p_ids = set(json.loads(p_path.read_bytes().decode("utf-8-sig")).get("skinIds", []))
+            except Exception:
+                p_ids = set()
+        pose_ids_map[oid] = p_ids
 
-    if voice_info["state"] == "conflict" and with_voice:
-        ctx["hasConflict"] = True
-
-    if ctx["hasConflict"]:
-        # Still display remaining diagnostic rows cleanly
-        if voice_info["state"] == "conflict":
-            ctx["items"].append({"name": "日语语音与头像", "state": "冲突", "detail": voice_info["detail"]})
-        ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
-        ctx["status"] = "存在冲突"
-        ctx["message"] = "检测到同名或编号冲突，未执行任何修改。请查看检测结果排查。"
-        ctx["ok"] = True
-        return ctx
-
-    # Check pose config for conflicts against target slot (active_slot or free_slot)
-    target_slot_for_check = active_slot if active_slot is not None else ctx["freeSlot"]
-    pose_conflict_msg = None
-    pose_entries = pose_cfg.get("profiles", [])
-    matching_pose_entries = [
-        p for p in pose_entries if str(p.get("file", "")).casefold() == pose_meta["file"].casefold()
-    ]
-    if len(matching_pose_entries) > 1:
-        pose_conflict_msg = f"config.toml 中存在多条重复的 {pose_meta['file']} 登记"
-    elif pose_json_path.is_file() and not pose_ours_on_disk:
-        pose_conflict_msg = f"pose-retarget 目录中已有非本套的同名文件 {pose_meta['file']}"
-    elif target_slot_for_check is not None:
-        want_ids = set(slot_skin_ids(target_slot_for_check))
-        for p in pose_entries:
-            fn = str(p.get("file", ""))
-            if fn.casefold() == pose_meta["file"].casefold():
-                continue
-            other_path = pose_dir / fn
-            if other_path.is_file():
-                try:
-                    other_obj = json.loads(other_path.read_bytes().decode("utf-8-sig"))
-                    if str(other_obj.get("name", "")).casefold() == pose_meta["internalName"].casefold():
-                        pose_conflict_msg = f"其他姿态文件 {fn} 占用了相同内部名称 {pose_meta['internalName']}"
-                        break
-                    overlap = want_ids.intersection(other_obj.get("skinIds", []))
-                    if overlap:
-                        pose_conflict_msg = f"目标槽位编号与 {fn} 冲突：{sorted(overlap)[:3]}"
-                        break
-                except Exception:
-                    continue
-
-    if pose_conflict_msg:
-        ctx["hasConflict"] = True
-        ctx["items"].append({"name": "姿态与物理", "state": "冲突", "detail": pose_conflict_msg})
-        ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
-        ctx["status"] = "存在冲突"
-        ctx["message"] = pose_conflict_msg
-        ctx["ok"] = True
-        return ctx
-
-    # Now evaluate skin / LOD / face / pose / voice in detail!
-    if our_row is None and receipt is None:
-        # Completely fresh (not installed)
-        ctx["skinStatus"] = "absent"
-        ctx["installedVersion"] = "未安装"
-        if ctx["freeSlot"] is None:
-            ctx["items"].append(
-                {
-                    "name": "高精度外观",
-                    "state": "不可用",
-                    "detail": "30 个自制槽位已全部占满，请先在基米启动器腾出 1 个空位",
-                }
+        known_names = {sm["name"].casefold(), *(n.casefold() for n in sm.get("legacyNames", []))}
+        o_rec = receipt_outfits.get(oid)
+        matches = []
+        for r in rows:
+            is_print = r.get("print") == sm["print"]
+            is_rec_slot = bool(o_rec and r["slot"] == o_rec.get("slot") and r.get("source") == sm["sourceModel"])
+            is_legacy = (
+                str(r.get("name", "")).casefold() in known_names
+                and r.get("source") == sm["sourceModel"]
+                and r.get("hero") == -1
+                and p_ours
+                and set(slot_skin_ids(r["slot"])) <= p_ids
             )
-            ctx["items"].append({"name": "远景外观", "state": "未安装", "detail": "待有空闲槽位后安装"})
-            ctx["items"].append({"name": "动态表情", "state": "未安装", "detail": "待有空闲槽位后安装"})
-            ctx["items"].append({"name": "姿态与物理", "state": "未安装", "detail": "待有空闲槽位后安装"})
-        else:
-            fs = ctx["freeSlot"]
-            ctx["items"].append(
-                {
-                    "name": "高精度外观",
-                    "state": "未安装",
-                    "detail": f"当前已占 {ctx['usedSlots']}/30 格，将自动安装到第 {fs + 1} 格（{7900 + fs}）并命名为 {PRODUCT}",
-                }
-            )
-            ctx["items"].append(
-                {
-                    "name": "远景外观",
-                    "state": "未安装",
-                    "detail": "包含独立压缩远景件（约 12.1 MiB，较复用高清件缩小约 75%）",
-                }
-            )
-            ctx["items"].append(
-                {"name": "动态表情", "state": "未安装", "detail": "包含 16 组面部形变与自动眨眼"}
-            )
-            ctx["items"].append(
-                {"name": "姿态与物理", "state": "未安装", "detail": "包含 280 骨独立骨架与 129 物理骨配置"}
-            )
-            ctx["needsSkinStage"] = True
-            ctx["needsPoseWrite"] = True
+            if is_print or is_rec_slot or is_legacy:
+                matches.append(r)
+                claimed_row_slots.add(r["slot"])
+        matched_rows_by_oid[oid] = matches
 
-        # Voice row
-        _append_voice_row(ctx, voice_info, with_voice)
-        ctx["items"].append(
-            {
-                "name": "名称与头像",
-                "state": "正常",
-                "detail": f"全局统一为「{PRODUCT}」；语音列表显示本套渲染头像，普通自制皮肤由基米原版显示通用图标",
-            }
-        )
-        ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
+    # Check stranger conflicts and duplicates per outfit
+    stranger_conflicts_by_oid: dict[str, list[dict[str, Any]]] = {}
+    for om in outfits_meta:
+        oid = om["id"]
+        sm = om["skin"]
+        known_names = {sm["name"].casefold(), *(n.casefold() for n in sm.get("legacyNames", []))}
+        strangers = [
+            r for r in rows if r["slot"] not in claimed_row_slots and str(r.get("name", "")).casefold() in known_names
+        ]
+        stranger_conflicts_by_oid[oid] = strangers
+        if strangers or len(matched_rows_by_oid[oid]) > 1:
+            ctx["hasConflict"] = True
 
-        if ctx["runtimeMode"] != "full":
-            ctx["status"] = "版本不支持"
-            ctx["message"] = f"当前基米版本（{ctx['gameVersion']}）尚未收录导入模块，暂不支持全新安装，请等待新版管理器适配。"
-            ctx["canInstall"] = False
-        elif ctx["freeSlot"] is None:
-            ctx["status"] = "槽位已满"
-            ctx["message"] = "基米 30 个自制槽位已满，请先释放一个槽位再安装。"
-            ctx["canInstall"] = False
-        elif game_dir is None:
-            ctx["status"] = "缺少游戏本体"
-            ctx["message"] = game_dir_err or "未找到游戏本体目录，无法执行导入。"
-            ctx["canInstall"] = False
-        else:
-            ctx["status"] = "未安装"
-            ctx["message"] = f"环境校验通过，可一键安装「{PRODUCT}」v{manifest['version']} 到第 {ctx['freeSlot'] + 1} 格。"
-            ctx["canInstall"] = True
-            ctx["needsVoiceWrite"] = with_voice and voice_info["state"] != "ok"
-        if voice_info["managed"]:
-            ctx["canUninstall"] = True
-        return ctx
-
-    # Otherwise: either our_row exists OR receipt exists (possibly skin row got deleted externally -> needs repair!)
-    slot = active_slot
-    if slot is None:
-        # Receipt existed, slot was taken by another skin, and our skin row is gone
-        ctx["skinStatus"] = "corrupt"
-        ctx["installedVersion"] = receipt.get("version", "已受损") if receipt else "已受损"
-        ctx["isManaged"] = True
-        ctx["items"].append(
-            {
-                "name": "高精度外观",
-                "state": "缺失",
-                "detail": f"原登记槽位已丢失或被占用，请先卸载残留记录或重新安装到空位",
-            }
-        )
-        _append_voice_row(ctx, voice_info, with_voice)
-        ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
-        ctx["canUninstall"] = True
-        ctx["status"] = "缺失"
-        ctx["message"] = "上次安装的皮肤记录已丢失且原槽位被其他皮肤占用。可卸载清理残留或撤销变更。"
-        return ctx
-
-    model = 7900 + slot
-    expected_slot = skin_meta["slots"][str(slot)]
-    expected_files: dict[str, dict[str, Any]] = expected_slot["files"]
+    # Prune stale per-outfit receipts if user deleted all files of that outfit externally
     parts_dir = user_root / "content" / "parts"
     faces_dir = user_root / "faces"
     mats_dir = user_root / "materials"
+    effective_o_receipt: dict[str, dict[str, Any] | None] = {}
+    for om in outfits_meta:
+        oid = om["id"]
+        o_rec = receipt_outfits.get(oid)
+        our_row = matched_rows_by_oid[oid][0] if len(matched_rows_by_oid[oid]) == 1 else None
+        if our_row is None and o_rec is not None:
+            r_slot = o_rec.get("slot")
+            r_model = 7900 + r_slot if isinstance(r_slot, int) and 0 <= r_slot < 30 else None
+            has_any = False
+            if r_model is not None:
+                has_any = any(
+                    (parts_dir / fn).exists() for fn in om["skin"]["slots"][str(r_slot)]["files"]
+                ) or (faces_dir / f"{r_model}.bin").exists()
+            p_path = pose_dir / om["pose"]["file"]
+            if not has_any and not p_path.exists():
+                o_rec = None
+        effective_o_receipt[oid] = o_rec
 
-    # Check HQ parts (non _l)
-    hq_missing, hq_mismatch = [], []
-    lod_missing, lod_mismatch, lod_same_as_hq = [], [], []
-    row_files_map = {f["name"]: f for f in (our_row.get("files", []) if our_row else [])}
+    has_any_voice_file = (bool((receipt or {}).get("voiceInstalled")) if voice_info["state"]=="external"
+                          else voice_info["voiceDest"].exists() or voice_info["iconDest"].exists())
+    if receipt is not None and not any(effective_o_receipt.values()) and not has_any_voice_file:
+        receipt = None
+        ctx["receipt"] = None
+        voice_info = scan_voices(data_dir, voice_meta, None)
+        ctx["voiceInfo"] = voice_info
 
-    for fname, fmeta in expected_files.items():
-        fp = parts_dir / fname
-        is_lod = "_l." in fname
-        if not fp.is_file():
-            (lod_missing if is_lod else hq_missing).append(fname)
-            continue
-        assert_no_reparse(fp)
-        disk_sha = sha256_file(fp)
-        manifest_entry = row_files_map.get(fname)
-        manifest_ok = (
-            manifest_entry is not None
-            and manifest_entry.get("sha256") == fmeta["sha256"]
-            and manifest_entry.get("length") == fmeta["length"]
-        )
-        if disk_sha != fmeta["sha256"] or not manifest_ok:
-            if is_lod:
-                hq_peer = parts_dir / fname.replace("_l.", ".")
-                if hq_peer.is_file() and disk_sha == sha256_file(hq_peer):
-                    lod_same_as_hq.append(fname)
-                else:
-                    lod_mismatch.append(fname)
-            else:
-                hq_mismatch.append(fname)
+    # Compute pool of truly free slots (excluding occupied slots and any live receipt slots)
+    reserved_slots = set(occupied_slots)
+    for oid, o_rec in effective_o_receipt.items():
+        if o_rec is not None and isinstance(o_rec.get("slot"), int):
+            reserved_slots.add(o_rec["slot"])
+    free_slots_pool = [s for s in range(30) if s not in reserved_slots]
 
-    # Check material
-    mat_problems = []
-    row_mats = {m.get("key"): m for m in (our_row.get("materials", []) if our_row else [])}
-    for m in skin_meta.get("materials", []):
-        mp = mats_dir / f"{m['key']}.matbin"
-        if not mp.is_file():
-            mat_problems.append(f"缺少材质 {m['key']}.matbin")
-        else:
-            assert_no_reparse(mp)
-            if sha256_file(mp) != m["sha256"]:
-                mat_problems.append(f"材质 {m['key']}.matbin 校验不符")
-        rm = row_mats.get(m["key"])
-        if rm is None or rm.get("sha256") != m["sha256"] or rm.get("shader") != m["shader"]:
-            mat_problems.append("清单材质登记不符")
+    ctx["availableSlots"] = list(free_slots_pool)
 
-    # Check user-skins row metadata (name, glow, partInfo)
-    row_meta_issues = []
-    name_is_legacy = False
-    if our_row is None:
-        row_meta_issues.append("user-skins.json 缺少本套条目")
-    else:
-        if our_row.get("name") != skin_meta["name"]:
-            if str(our_row.get("name", "")).casefold() in known_names:
-                name_is_legacy = True
-                row_meta_issues.append(f"名称为旧名「{our_row.get('name')}」")
-            else:
-                row_meta_issues.append(f"名称不符「{our_row.get('name')}」")
-        if our_row.get("glow") != skin_meta["glow"]:
-            row_meta_issues.append("光晕标记不符")
-        if our_row.get("partInfo") != skin_meta.get("partInfo"):
-            row_meta_issues.append("红宝石光晕开关标记不符")
-
-    # Check face.bin
-    face_path = faces_dir / f"{model}.bin"
-    face_state = "ok"
-    face_detail = f"faces/{model}.bin 校验通过（16 组表情 · 10 名英雄编号匹配）"
-    if not face_path.is_file():
-        face_state = "missing"
-        face_detail = f"缺少 faces/{model}.bin（无 16 组动态表情）"
-    else:
-        assert_no_reparse(face_path)
-        raw_face = face_path.read_bytes()
-        ids_ok = len(raw_face) >= 184 and list(struct.unpack_from("<10I", raw_face, 144)) == slot_skin_ids(slot)
-        if sha256_bytes(raw_face) != expected_slot["faceSha256"] or not ids_ok:
-            face_state = "mismatch"
-            face_detail = f"faces/{model}.bin 哈希或英雄编号不符"
-
-    # Check pose-retarget/CC_Straitjacket.json and config.toml
-    with zipfile.ZipFile(pack_path, "r") as z:
-        expected_pose_bytes = build_pose_bytes(z.read(pose_meta["templateFile"]), slot)
-    expected_pose_sha = sha256_bytes(expected_pose_bytes)
-
-    pose_state = "ok"
-    pose_detail = f"姿态配置与 config.toml 哈希通过（10 名英雄 · {model}）"
-    pose_exact_match = False
-    if not pose_json_path.is_file():
-        pose_state = "missing"
-        pose_detail = f"缺少姿态配置文件 {pose_meta['file']}"
-    else:
-        assert_no_reparse(pose_json_path)
-        disk_pose_bytes = pose_json_path.read_bytes()
-        disk_pose_sha = sha256_bytes(disk_pose_bytes)
-        entry_ok = (
-            len(matching_pose_entries) == 1
-            and str(matching_pose_entries[0].get("sha256", "")).lower() == disk_pose_sha
-        )
-        try:
-            disk_pose_obj = json.loads(disk_pose_bytes.decode("utf-8-sig"))
-        except Exception:
-            disk_pose_obj = None
-        expected_pose_obj = json.loads(expected_pose_bytes.decode("utf-8"))
-
-        if disk_pose_sha == expected_pose_sha and entry_ok:
-            pose_state = "ok"
-            pose_exact_match = True
-        elif disk_pose_obj == expected_pose_obj and entry_ok:
-            # Semantic match (e.g. legacy CRLF vs LF) with valid config.toml hash
-            pose_state = "ok"
-            pose_exact_match = True
-            pose_detail = f"姿态配置与 config.toml 哈希一致（10 名英雄 · {model}）"
-        elif not entry_ok:
-            pose_state = "corrupt"
-            pose_detail = (
-                "config.toml 未登记本套姿态"
-                if not matching_pose_entries
-                else "config.toml 登记哈希与磁盘姿态文件不符"
-            )
-        elif disk_pose_obj and disk_pose_obj.get("skinIds") != slot_skin_ids(slot):
-            pose_state = "mismatch"
-            pose_detail = f"姿态文件绑定的英雄编号与当前槽位 {model} 不一致"
-        else:
-            pose_state = "outdated"
-            pose_detail = "姿态配置与当前离线包存在版本差异，可随更新同步"
-
-    # Determine version relationship & managed ownership
-    all_skin_exact = (
-        not hq_missing
-        and not hq_mismatch
-        and not lod_missing
-        and not lod_mismatch
-        and not lod_same_as_hq
-        and not mat_problems
-        and not row_meta_issues
-        and face_state == "ok"
-    )
-    is_legacy = (
-        receipt is None
-        and our_row is not None
-        and (name_is_legacy or bool(lod_same_as_hq) or face_state == "missing" or not all_skin_exact)
-    )
-    is_managed = receipt is not None or (all_skin_exact and pose_exact_match)
-    ctx["isManaged"] = is_managed
+    # Collect equipped models once
+    all_candidate_models: list[int] = []
+    for om in outfits_meta:
+        oid = om["id"]
+        our_row = matched_rows_by_oid[oid][0] if len(matched_rows_by_oid[oid]) == 1 else None
+        o_rec = effective_o_receipt[oid]
+        if our_row is not None:
+            all_candidate_models.append(7900 + our_row["slot"])
+        elif o_rec is not None and isinstance(o_rec.get("slot"), int):
+            all_candidate_models.append(7900 + o_rec["slot"])
+    equipped_models, voice_in_use = check_wardrobe_references(menu_dir, all_candidate_models, int(voice_meta["id"]))
 
     pack_ver_tuple = parse_semver(manifest["version"])
-    if receipt is not None:
-        inst_ver = str(receipt.get("version", ""))
-        inst_ver_tuple = parse_semver(inst_ver)
-        ctx["installedVersion"] = inst_ver or "未知"
-    elif all_skin_exact and pose_exact_match:
-        inst_ver = manifest["version"]
-        inst_ver_tuple = pack_ver_tuple
-        ctx["installedVersion"] = inst_ver
-    else:
-        inst_ver = "旧版"
-        inst_ver_tuple = None
-        ctx["installedVersion"] = "旧版"
+    pose_entries = pose_cfg.get("profiles", [])
+    registered = pose_headers(pose_dir, pose_entries, manifest.get("poseIndex", {}))
+    own_pose_files = {om["pose"]["file"] for om in outfits_meta}
 
-    is_upgrade = False
-    is_downgrade = False
-    if is_legacy:
-        is_upgrade = True
-    elif inst_ver_tuple is not None and pack_ver_tuple is not None:
-        if inst_ver_tuple < pack_ver_tuple:
-            is_upgrade = True
-        elif inst_ver_tuple > pack_ver_tuple:
-            is_downgrade = True
+    # Pre-open pack zip once to build expected pose bytes for each outfit
+    with zipfile.ZipFile(pack_path, "r") as zf:
+        pose_templates = {om["id"]: zf.read(om["pose"]["templateFile"]) for om in outfits_meta}
 
-    # For receipt-tracked same-version installs, distinguish clean vs corrupted
-    # For upgrade (legacy or older version), differences are "待更新" instead of "损坏"
-    # Build HQ row
-    if not hq_missing and not hq_mismatch and not mat_problems and not row_meta_issues:
-        hq_row_state = "正常"
-        hq_row_detail = f"{PRODUCT} · 第 {slot + 1} 格（{model}），4 个近景件与红宝石光晕开关校验通过"
-    elif is_upgrade and not hq_missing:
-        hq_row_state = "待更新"
-        reasons = []
-        if name_is_legacy:
-            reasons.append(f"旧名「{our_row.get('name')}」将统一为「{PRODUCT}」")
-        if hq_mismatch:
-            reasons.append(f"近景件可升级（{len(hq_mismatch)} 个）")
-        if mat_problems:
-            reasons.append("材质/开关标记将更新")
-        hq_row_detail = f"第 {slot + 1} 格（{model}）：" + ("；".join(reasons) or "将沿用原槽位原地升级")
-    elif is_downgrade:
-        hq_row_state = "不兼容"
-        hq_row_detail = f"已装版本 v{inst_ver} 高于所选包 v{manifest['version']}，不支持降级"
-    else:
-        hq_row_state = "缺失" if hq_missing and not hq_mismatch else "损坏"
-        bits = []
-        if hq_missing:
-            bits.append(f"缺少 {', '.join(hq_missing[:2])}")
-        if hq_mismatch:
-            bits.append(f"校验不符 {', '.join(hq_mismatch[:2])}")
-        bits.extend(mat_problems[:2])
-        bits.extend(row_meta_issues[:2])
-        hq_row_detail = f"第 {slot + 1} 格（{model}）：" + "；".join(bits)
-        ctx["skinCorrupt"] = True
+    # Evaluate each outfit in detail
+    outfits_state: list[dict[str, Any]] = []
+    own_active_slots: set[int] = set()
 
-    # Build LOD row
-    if not lod_missing and not lod_mismatch and not lod_same_as_hq:
-        lod_row_state = "正常"
-        lod_row_detail = "4 个独立远景件哈希通过（约 12.1 MiB）"
-    elif is_upgrade and (lod_same_as_hq or lod_mismatch):
-        lod_row_state = "待更新"
-        lod_row_detail = (
-            "当前仍复用高清件作为远景，更新后替换为独立压缩远景件"
-            if lod_same_as_hq
-            else "更新包包含新版远景件"
+    for om in outfits_meta:
+        oid = om["id"]
+        label = om["label"]
+        sm = om["skin"]
+        pm = om["pose"]
+        selected = oid in selected_ids
+        matches = matched_rows_by_oid[oid]
+        strangers = stranger_conflicts_by_oid[oid]
+        o_rec = effective_o_receipt[oid]
+        pose_json_path = pose_dir / pm["file"]
+        pose_ours_on_disk = pose_ours_map[oid]
+
+        st: dict[str, Any] = {
+            "id": oid,
+            "label": label,
+            "displayName": sm["name"],
+            "meta": om,
+            "selected": selected,
+            "ourRow": matches[0] if len(matches) == 1 and not strangers else None,
+            "receipt": o_rec,
+            "slot": None,
+            "assignedFreeSlot": None,
+            "installed": False,
+            "managed": False,
+            "isLegacy": False,
+            "isUpgrade": False,
+            "isDowngrade": False,
+            "installedVersion": "未安装",
+            "skinCorrupt": False,
+            "poseCorrupt": False,
+            "needsSkinStage": False,
+            "needsPoseWrite": False,
+            "hasConflict": False,
+            "noSlot": False,
+            "inUse": False,
+            "summaryState": "未安装",
+            "skinRowState": "未安装",
+            "skinRowDetail": "",
+            "poseRowState": "未安装",
+            "poseRowDetail": "",
+            "conflictMsg": "",
+        }
+
+        if strangers:
+            st["hasConflict"] = True
+            desc = "、".join(f"第 {r['slot'] + 1} 格（{r['model']} / {r['name']}）" for r in strangers)
+            st["conflictMsg"] = f"检测到同名但来源不同的皮肤（{desc}），已停止自动覆盖以保护原有外观"
+            st["summaryState"] = "冲突"
+            st["skinRowState"] = "冲突"
+            st["skinRowDetail"] = st["conflictMsg"]
+            outfits_state.append(st)
+            continue
+        if len(matches) > 1:
+            st["hasConflict"] = True
+            desc = "、".join(f"第 {r['slot'] + 1} 格（{r['model']} / {r['name']}）" for r in matches)
+            st["conflictMsg"] = f"同时发现多个「{sm['name']}」条目（{desc}），请先在基米启动器移除多余副本"
+            st["summaryState"] = "冲突"
+            st["skinRowState"] = "冲突"
+            st["skinRowDetail"] = st["conflictMsg"]
+            outfits_state.append(st)
+            continue
+
+        our_row = st["ourRow"]
+        active_slot = (
+            our_row["slot"]
+            if our_row is not None
+            else (o_rec.get("slot") if o_rec and o_rec.get("slot") not in occupied_slots else None)
         )
-    elif is_downgrade:
-        lod_row_state = "差异"
-        lod_row_detail = "与较低版本离线包不一致"
-    else:
-        lod_row_state = "缺失" if lod_missing else "损坏"
-        bad = lod_missing or lod_mismatch or lod_same_as_hq
-        lod_row_detail = f"远景件异常：{', '.join(bad[:2])}"
-        ctx["skinCorrupt"] = True
+        st["slot"] = active_slot
+        if active_slot is not None:
+            own_active_slots.add(active_slot)
 
-    # Build Face row
-    if face_state == "ok":
-        face_row_state = "正常"
-        face_row_detail = face_detail
-    elif is_upgrade and face_state == "missing":
-        face_row_state = "缺失"
-        face_row_detail = "当前没有本套面部形变，更新后启用 16 组表情与自动眨眼"
-    elif is_upgrade:
-        face_row_state = "待更新"
-        face_row_detail = "更新后同步新版面部形变文件"
-    elif is_downgrade:
-        face_row_state = "差异"
-        face_row_detail = "与较低版本离线包不一致"
-    else:
-        face_row_state = "缺失" if face_state == "missing" else "损坏"
-        face_row_detail = face_detail
-        ctx["skinCorrupt"] = True
+        # Assign next free slot for absent outfits (even if unchecked, peek only if selected so slots don't get wasted)
+        target_slot_for_check = active_slot
+        if our_row is None and o_rec is None:
+            if selected:
+                if free_slots_pool:
+                    fs = free_slots_pool.pop(0)
+                    st["assignedFreeSlot"] = fs
+                    target_slot_for_check = fs
+                else:
+                    st["noSlot"] = True
+            else:
+                # Peek first free slot just for display
+                if free_slots_pool:
+                    st["assignedFreeSlot"] = free_slots_pool[0]
+                    target_slot_for_check = free_slots_pool[0]
 
-    # Build Pose row
-    if pose_state == "ok":
-        pose_row_state = "正常"
-        pose_row_detail = pose_detail
-    elif is_upgrade and pose_state in ("outdated", "mismatch"):
-        pose_row_state = "待更新"
-        pose_row_detail = pose_detail
-    elif is_downgrade:
-        pose_row_state = "差异"
-        pose_row_detail = "与较低版本离线包不一致"
-    else:
-        pose_row_state = "缺失" if pose_state == "missing" else "损坏"
-        pose_row_detail = pose_detail
-        ctx["poseCorrupt"] = True
+        # Pose conflict checks
+        matching_pose_entries = [
+            p for p in pose_entries if str(p.get("file", "")).casefold() == pm["file"].casefold()
+        ]
+        pose_conflict_msg = None
+        if len(matching_pose_entries) > 1:
+            pose_conflict_msg = f"config.toml 中存在多条重复的 {pm['file']} 登记"
+        elif pose_json_path.is_file() and not pose_ours_on_disk:
+            pose_conflict_msg = f"pose-retarget 目录中已有非本套的同名文件 {pm['file']}"
+        elif target_slot_for_check is not None:
+            want_ids = set(slot_skin_ids(target_slot_for_check))
+            for fn, (reg_name, sids) in registered.items():
+                if fn.casefold() == pm["file"].casefold():
+                    continue
+                if reg_name == pm["internalName"].casefold():
+                    pose_conflict_msg = f"其他姿态文件 {fn} 占用了相同内部名称 {pm['internalName']}"
+                    break
+                overlap = want_ids.intersection(sids)
+                if overlap:
+                    pose_conflict_msg = f"目标槽位编号与 {fn} 冲突：{sorted(overlap)[:3]}"
+                    break
 
-    skin_in_use, voice_in_use = check_wardrobe_references(menu_dir, model, int(voice_meta["id"]))
-    if skin_in_use:
-        hq_row_detail += "（当前衣柜已穿戴）"
+        if pose_conflict_msg:
+            st["hasConflict"] = True
+            st["conflictMsg"] = pose_conflict_msg
+            st["summaryState"] = "冲突"
+            st["poseRowState"] = "冲突"
+            st["poseRowDetail"] = pose_conflict_msg
+            ctx["hasConflict"] = True
+            outfits_state.append(st)
+            continue
 
-    # Detect other installed custom skins whose valid pose JSONs were dropped from config.toml (e.g. after Hajimi update)
-    unregistered_peers = find_unregistered_custom_poses(pose_dir, pose_cfg, rows, slot, pose_meta["file"])
+        # Case A: Absent (not installed yet)
+        if our_row is None and o_rec is None:
+            lod_desc = f"独立远景约 {sm.get('lodSizeMiB', 0):.1f} MiB"
+            am_feat = str(om.get("amFeature") or ("红宝石光晕开关" if om.get("hasGlowSwitch") else "")).strip()
+            glow_desc = f" · {am_feat}" if am_feat else ""
+            expr_n = int(sm.get("expressionCount", 16))
+            if not selected:
+                st["summaryState"] = "未安装"
+                st["skinRowState"] = "未安装"
+                st["skinRowDetail"] = f"未勾选安装（{sm['name']} · {expr_n} 组表情 · {lod_desc}{glow_desc}；勾选即可随时补装）"
+                st["poseRowState"] = "未安装"
+                st["poseRowDetail"] = f"{pm['targetBoneCount']} 骨 · {pm.get('physBoneCount', 0)} 物理骨（未勾选）"
+            elif st["noSlot"]:
+                st["summaryState"] = "槽位不足"
+                st["skinRowState"] = "不可用"
+                st["skinRowDetail"] = "30 个自制槽位不足，请先在基米启动器腾出空位或取消勾选部分套装"
+                st["poseRowState"] = "未安装"
+                st["poseRowDetail"] = "待有空闲槽位后安装"
+            else:
+                fs = st["assignedFreeSlot"]
+                st["summaryState"] = "未安装"
+                st["skinRowState"] = "未安装"
+                st["skinRowDetail"] = (
+                    f"将自动安装到第 {fs + 1} 格（{7900 + fs}）并命名为「{sm['name']}」"
+                    f"（{len(sm['parts'])} 近景 + {len(sm['parts'])} 独立远景 {sm.get('lodSizeMiB', 0):.1f} MiB + {expr_n} 组表情{glow_desc}）"
+                )
+                st["poseRowState"] = "未安装"
+                st["poseRowDetail"] = f"{pm['file']}（{pm['targetBoneCount']} 骨 · {pm.get('physBoneCount', 0)} 物理骨）"
+                st["needsSkinStage"] = True
+                st["needsPoseWrite"] = True
+            outfits_state.append(st)
+            continue
+
+        # Case B: Receipt exists but slot lost & taken by another skin
+        if active_slot is None:
+            st["installed"] = True
+            st["managed"] = True
+            st["skinCorrupt"] = True
+            st["installedVersion"] = (o_rec or {}).get("version") or (receipt or {}).get("version") or "已受损"
+            st["summaryState"] = "缺失"
+            st["skinRowState"] = "缺失"
+            st["skinRowDetail"] = "原登记槽位已丢失且被其他皮肤占用，请先卸载清理残留记录后再安装"
+            st["poseRowState"] = "缺失"
+            st["poseRowDetail"] = "原槽位已失效"
+            outfits_state.append(st)
+            continue
+
+        # Case C: Installed (either row exists or receipt slot still free) -> full file-by-file verification
+        st["installed"] = True
+        slot = active_slot
+        model = 7900 + slot
+        st["inUse"] = model in equipped_models
+        expected_slot = sm["slots"][str(slot)]
+        expected_files: dict[str, dict[str, Any]] = expected_slot["files"]
+        row_files_map = {f["name"]: f for f in (our_row.get("files", []) if our_row else [])}
+
+        hq_missing, hq_mismatch = [], []
+        lod_missing, lod_mismatch, lod_same_as_hq = [], [], []
+        for fname, fmeta in expected_files.items():
+            fp = parts_dir / fname
+            is_lod = "_l." in fname
+            if not fp.is_file():
+                (lod_missing if is_lod else hq_missing).append(fname)
+                continue
+            assert_no_reparse(fp)
+            disk_sha = sha256_file(fp)
+            m_ent = row_files_map.get(fname)
+            m_ok = m_ent is not None and m_ent.get("sha256") == fmeta["sha256"] and m_ent.get("length") == fmeta["length"]
+            if disk_sha != fmeta["sha256"] or not m_ok:
+                if is_lod:
+                    hq_peer = parts_dir / fname.replace("_l.", ".")
+                    if hq_peer.is_file() and disk_sha == sha256_file(hq_peer):
+                        lod_same_as_hq.append(fname)
+                    else:
+                        lod_mismatch.append(fname)
+                else:
+                    hq_mismatch.append(fname)
+
+        mat_problems = []
+        row_mats = {m.get("key"): m for m in (our_row.get("materials", []) if our_row else [])}
+        for m in sm.get("materials", []):
+            mp = mats_dir / f"{m['key']}.matbin"
+            if not mp.is_file():
+                mat_problems.append(f"缺少材质 {m['key']}.matbin")
+            else:
+                assert_no_reparse(mp)
+                if sha256_file(mp) != m["sha256"]:
+                    mat_problems.append(f"材质 {m['key']}.matbin 校验不符")
+            rm = row_mats.get(m["key"])
+            if rm is None or rm.get("sha256") != m["sha256"] or rm.get("shader") != m["shader"]:
+                mat_problems.append("清单材质登记不符")
+
+        known_names = {sm["name"].casefold(), *(n.casefold() for n in sm.get("legacyNames", []))}
+        row_meta_issues = []
+        name_is_legacy = False
+        if our_row is None:
+            row_meta_issues.append("user-skins.json 缺少本套条目")
+        else:
+            if our_row.get("name") != sm["name"]:
+                if str(our_row.get("name", "")).casefold() in known_names:
+                    name_is_legacy = True
+                    row_meta_issues.append(f"旧名「{our_row.get('name')}」→「{sm['name']}」")
+                else:
+                    row_meta_issues.append(f"名称不符「{our_row.get('name')}」")
+            if bool(our_row.get("glow", False)) != bool(sm.get("glow", False)):
+                row_meta_issues.append("光晕标记不符")
+            if (our_row.get("partInfo") or {}) != (sm.get("partInfo") or {}):
+                row_meta_issues.append("可拆开关标记不符")
+
+        face_path = faces_dir / f"{model}.bin"
+        face_state = "ok"
+        if not face_path.is_file():
+            face_state = "missing"
+        else:
+            assert_no_reparse(face_path)
+            raw_face = face_path.read_bytes()
+            ids_ok = len(raw_face) >= 184 and list(struct.unpack_from("<10I", raw_face, 144)) == slot_skin_ids(slot)
+            if sha256_bytes(raw_face) != expected_slot["faceSha256"] or not ids_ok:
+                face_state = "mismatch"
+
+        expected_pose_bytes = build_pose_bytes(pose_templates[oid], slot)
+        expected_pose_sha = sha256_bytes(expected_pose_bytes)
+        pose_state = "ok"
+        pose_exact_match = False
+        pose_detail = f"{pm['file']} 与 config.toml 哈希通过（{pm['targetBoneCount']} 骨 · {pm.get('physBoneCount', 0)} 物理骨 · {model}）"
+        if not pose_json_path.is_file():
+            pose_state = "missing"
+            pose_detail = f"缺少姿态配置文件 {pm['file']}"
+        else:
+            assert_no_reparse(pose_json_path)
+            disk_pose_bytes = pose_json_path.read_bytes()
+            disk_pose_sha = sha256_bytes(disk_pose_bytes)
+            entry_ok = (
+                len(matching_pose_entries) == 1
+                and str(matching_pose_entries[0].get("sha256", "")).lower() == disk_pose_sha
+            )
+            try:
+                disk_pose_obj = json.loads(disk_pose_bytes.decode("utf-8-sig"))
+            except Exception:
+                disk_pose_obj = None
+            expected_pose_obj = json.loads(expected_pose_bytes.decode("utf-8"))
+
+            if disk_pose_sha == expected_pose_sha and entry_ok:
+                pose_state = "ok"
+                pose_exact_match = True
+            elif disk_pose_obj == expected_pose_obj and entry_ok:
+                pose_state = "ok"
+                pose_exact_match = True
+            elif not entry_ok:
+                pose_state = "corrupt"
+                pose_detail = (
+                    f"config.toml 未登记 {pm['file']}"
+                    if not matching_pose_entries
+                    else f"config.toml 登记哈希与磁盘 {pm['file']} 不符"
+                )
+            elif disk_pose_obj and disk_pose_obj.get("skinIds") != slot_skin_ids(slot):
+                pose_state = "mismatch"
+                pose_detail = f"姿态文件绑定的英雄编号与当前槽位 {model} 不一致"
+            else:
+                pose_state = "outdated"
+                pose_detail = f"姿态配置 {pm['file']} 与当前离线包存在版本差异，可随更新同步"
+
+        all_skin_exact = (
+            not hq_missing
+            and not hq_mismatch
+            and not lod_missing
+            and not lod_mismatch
+            and not lod_same_as_hq
+            and not mat_problems
+            and not row_meta_issues
+            and face_state == "ok"
+        )
+        is_legacy = (
+            o_rec is None
+            and our_row is not None
+            and (name_is_legacy or bool(lod_same_as_hq) or face_state == "missing" or not all_skin_exact)
+        )
+        is_managed = o_rec is not None or (all_skin_exact and pose_exact_match)
+        st["managed"] = is_managed
+        st["isLegacy"] = is_legacy
+
+        if o_rec is not None:
+            inst_ver = str(o_rec.get("version") or (receipt or {}).get("version") or "")
+            inst_ver_tuple = parse_semver(inst_ver)
+            st["installedVersion"] = inst_ver or "未知"
+        elif all_skin_exact and pose_exact_match:
+            inst_ver = manifest["version"]
+            inst_ver_tuple = pack_ver_tuple
+            st["installedVersion"] = inst_ver
+        else:
+            inst_ver = "旧版"
+            inst_ver_tuple = None
+            st["installedVersion"] = "旧版"
+
+        is_upgrade = False
+        is_downgrade = False
+        if is_legacy:
+            is_upgrade = True
+        elif inst_ver_tuple is not None and pack_ver_tuple is not None:
+            if inst_ver_tuple < pack_ver_tuple and (not all_skin_exact or not pose_exact_match):
+                is_upgrade = True
+            elif inst_ver_tuple > pack_ver_tuple:
+                is_downgrade = True
+        st["isUpgrade"] = is_upgrade
+        st["isDowngrade"] = is_downgrade
+
+        st["needsSkinStage"] = not all_skin_exact
+        st["needsPoseWrite"] = pose_state != "ok"
+
+        use_note = "（当前衣柜已穿戴）" if st["inUse"] else ""
+        am_feat = str(om.get("amFeature") or ("红宝石光晕开关" if om.get("hasGlowSwitch") else "")).strip()
+        glow_note = f" · {am_feat}" if am_feat else ""
+        lod_mib_txt = f"{sm.get('lodSizeMiB', 0):.1f} MiB"
+        expr_n = int(sm.get("expressionCount", 16))
+
+        # Compose skin+LOD+face row
+        if all_skin_exact:
+            st["skinRowState"] = "正常"
+            st["skinRowDetail"] = (
+                f"「{sm['name']}」第 {slot + 1} 格（{model}）：{len(sm['parts'])} 近景 + {len(sm['parts'])} 独立远景（{lod_mib_txt}）+ {expr_n} 组表情{glow_note}校验通过{use_note}"
+            )
+        elif is_upgrade and all(
+            missing not in (o_rec or {}).get("skinFiles", {}) and missing not in row_files_map
+            for missing in hq_missing + lod_missing
+        ):
+            st["skinRowState"] = "待更新"
+            reasons = []
+            if hq_missing or lod_missing:
+                reasons.append("增加魔女头纱开关" if oid == "gothic_witch" else "增加套装部件")
+            if name_is_legacy:
+                reasons.append(f"旧名「{our_row.get('name')}」统一为「{sm['name']}」")
+            if hq_mismatch:
+                reasons.append(f"近景件升级（{len(hq_mismatch)} 个）")
+            if lod_same_as_hq:
+                reasons.append("替换独立压缩远景")
+            elif lod_mismatch:
+                reasons.append("更新远景件")
+            if face_state == "missing":
+                reasons.append(f"补齐 {expr_n} 组动态表情")
+            elif face_state == "mismatch":
+                reasons.append("更新面部形变")
+            if mat_problems:
+                reasons.append("更新材质/开关")
+            st["skinRowDetail"] = f"第 {slot + 1} 格（{model}）：" + ("；".join(reasons) or "将沿用原槽位原地升级") + use_note
+        elif is_downgrade:
+            st["skinRowState"] = "不兼容"
+            st["skinRowDetail"] = f"已装版本 v{inst_ver} 高于所选包 v{manifest['version']}，不支持降级{use_note}"
+        else:
+            st["skinCorrupt"] = True
+            bits = []
+            if hq_missing:
+                bits.append(f"缺少近景 {', '.join(hq_missing[:2])}")
+            if hq_mismatch:
+                bits.append(f"近景校验不符 {', '.join(hq_mismatch[:2])}")
+            if lod_missing:
+                bits.append(f"缺少远景 {', '.join(lod_missing[:2])}")
+            if lod_mismatch or lod_same_as_hq:
+                bits.append("远景件校验不符")
+            if face_state == "missing":
+                bits.append(f"缺少 faces/{model}.bin")
+            elif face_state == "mismatch":
+                bits.append(f"faces/{model}.bin 校验不符")
+            bits.extend(mat_problems[:2])
+            bits.extend(row_meta_issues[:2])
+            only_missing = bool(hq_missing or lod_missing or face_state == "missing") and not (
+                hq_mismatch or lod_mismatch or face_state == "mismatch" or mat_problems
+            )
+            st["skinRowState"] = "缺失" if only_missing else "损坏"
+            st["skinRowDetail"] = f"第 {slot + 1} 格（{model}）：" + "；".join(bits) + use_note
+
+        # Compose pose row
+        if pose_state == "ok":
+            st["poseRowState"] = "正常"
+            st["poseRowDetail"] = pose_detail
+        elif is_upgrade and pose_state in ("outdated", "mismatch"):
+            st["poseRowState"] = "待更新"
+            st["poseRowDetail"] = pose_detail
+        elif is_downgrade:
+            st["poseRowState"] = "差异"
+            st["poseRowDetail"] = "与较低版本离线包不一致"
+        else:
+            st["poseCorrupt"] = True
+            st["poseRowState"] = "缺失" if pose_state == "missing" else "损坏"
+            st["poseRowDetail"] = pose_detail
+
+        if is_downgrade:
+            st["summaryState"] = "不兼容"
+        elif st["skinCorrupt"] or st["poseCorrupt"]:
+            st["summaryState"] = "需修复"
+        elif is_upgrade:
+            st["summaryState"] = "待更新"
+        else:
+            st["summaryState"] = "正常"
+
+        outfits_state.append(st)
+
+    ctx["outfitsState"] = outfits_state
+
+    # Check other custom skins' wiped poses
+    unregistered_peers = find_unregistered_custom_poses(
+        pose_dir, pose_cfg, rows, own_active_slots, own_pose_files, registered
+    )
     ctx["unregisteredPeers"] = unregistered_peers
 
-    ctx["items"].append({"name": "高精度外观", "state": hq_row_state, "detail": hq_row_detail})
-    ctx["items"].append({"name": "远景外观", "state": lod_row_state, "detail": lod_row_detail})
-    ctx["items"].append({"name": "动态表情", "state": face_row_state, "detail": face_row_detail})
-    ctx["items"].append({"name": "姿态与物理", "state": pose_row_state, "detail": pose_row_detail})
+    # Emit per-outfit table rows
+    for st in outfits_state:
+        lbl = st["label"]
+        ctx["items"].append({"name": f"{lbl} · 外观与表情", "state": st["skinRowState"], "detail": st["skinRowDetail"]})
+        if st["poseRowDetail"]:
+            ctx["items"].append({"name": f"{lbl} · 姿态与物理", "state": st["poseRowState"], "detail": st["poseRowDetail"]})
+
+    explain_wardrobe(ctx, menu_dir, outfits_state)
+
+    # Emit peer poses row
     if unregistered_peers:
         pnames = "、".join(p["skinName"] for p in unregistered_peers[:4]) + (
             f" 等 {len(unregistered_peers)} 套" if len(unregistered_peers) > 4 else ""
@@ -1613,110 +1884,153 @@ def analyze(
                 "detail": "未发现其他已装自制皮肤丢失姿态登记",
             }
         )
-    _append_voice_row(ctx, voice_info, with_voice, voice_in_use=voice_in_use, is_downgrade=is_downgrade)
-    ctx["items"].append(
-        {
-            "name": "名称与头像",
-            "state": "待更新" if name_is_legacy else "正常",
-            "detail": (
-                f"当前皮肤名称为「{our_row.get('name')}」，更新后将统一为「{PRODUCT}」；语音列表使用渲染头像"
-                if name_is_legacy
-                else f"名称已统一为「{PRODUCT}」；语音列表显示本套渲染头像，普通自制皮肤由基米原版显示通用图标"
-            ),
-        }
-    )
+
+    any_downgrade = any(st["isDowngrade"] for st in outfits_state)
+    _append_voice_row(ctx, voice_info, with_voice, voice_in_use=voice_in_use, is_downgrade=any_downgrade)
     ctx["items"].append({"name": "恢复备份", "state": "就绪" if can_undo else "无", "detail": undo_detail})
 
-    ctx["needsSkinStage"] = not all_skin_exact
-    ctx["needsPoseWrite"] = pose_state != "ok"
+    # Compute installedVersion across installed outfits
+    installed_outfits = [st for st in outfits_state if st["installed"]]
+    managed_outfits = [st for st in outfits_state if st["managed"]]
+    if not installed_outfits:
+        ctx["installedVersion"] = "未安装"
+    elif receipt is not None and receipt.get("version"):
+        ctx["installedVersion"] = str(receipt["version"])
+    elif any(st["isLegacy"] for st in installed_outfits):
+        ctx["installedVersion"] = "旧版"
+    else:
+        ctx["installedVersion"] = manifest["version"]
+
     ctx["needsVoiceWrite"] = with_voice and voice_info["state"] != "ok"
     voice_corrupt = with_voice and voice_info["state"] == "corrupt"
     voice_needs_install = with_voice and voice_info["state"] in ("absent", "legacy", "outdated")
     prev_rel = str((receipt or {}).get("releaseId", ""))
     hajimi_updated = bool(prev_rel and release_id and prev_rel != release_id)
 
-    # Compute final buttons & status
-    ctx["canUninstall"] = is_managed
-    if is_downgrade:
+    # Keep an optional voice collision separate. The user can still install only clothes.
+    ctx["clothesConflict"] = ctx["hasConflict"]
+    if with_voice and voice_info["state"] == "conflict":
+        ctx["hasConflict"] = True
+    if ctx["hasConflict"]:
+        first_c = next((st["conflictMsg"] for st in outfits_state if st["hasConflict"]), "")
+        if not first_c and voice_info["state"] == "conflict":
+            first_c = voice_info["detail"]
+        ctx["status"] = "存在冲突"
+        ctx["message"] = first_c or "检测到同名或编号冲突，未执行任何修改。请查看检测结果排查。"
+        ctx["ok"] = True
+        return ctx
+
+    # Uninstall availability: at least one selected outfit is installed & managed, OR (no managed outfits & voice is managed)
+    selected_managed = [st for st in outfits_state if st["selected"] and st["managed"]]
+    ctx["canUninstall"] = bool(selected_managed) or (not managed_outfits and bool(voice_info["managed"]))
+
+    # Determine install / repair eligibility
+    selected_states = [st for st in outfits_state if st["selected"]]
+    selected_needs_install = [
+        st for st in selected_states if (not st["installed"] and not st["noSlot"]) or st["isUpgrade"]
+    ]
+    selected_no_slot = [st for st in selected_states if st["noSlot"]]
+    selected_install_needs_stage = any(st["needsSkinStage"] for st in selected_needs_install)
+
+    installed_corrupt = [st for st in installed_outfits if st["skinCorrupt"] or st["poseCorrupt"]]
+    repair_needs_stage = any(st["needsSkinStage"] for st in installed_corrupt)
+    any_repair_needed = bool(installed_corrupt) or bool(unregistered_peers) or voice_corrupt
+
+    if any_downgrade:
         ctx["canInstall"] = False
         ctx["canRepair"] = False
         ctx["status"] = "不兼容"
         ctx["message"] = (
-            f"当前已安装 v{inst_ver}，高于所选离线包 v{manifest['version']}，不支持直接降级。"
+            f"当前已安装 v{ctx['installedVersion']}，高于所选离线包 v{manifest['version']}，不支持直接降级。"
             "如需回退请点击「撤销上次变更」或先卸载。"
         )
-    elif is_upgrade:
-        if ctx["needsSkinStage"] and ctx["runtimeMode"] != "full":
+    elif selected_no_slot:
+        ctx["canInstall"] = False
+        ctx["canRepair"] = False
+        ctx["status"] = "槽位已满"
+        need_n = sum(1 for st in selected_states if not st["installed"])
+        rem_n = 30 - len(reserved_slots)
+        ctx["message"] = f"可用自制槽位不足（所选新套装需要 {need_n} 格，当前仅剩 {max(0, rem_n)} 格），请先腾出空位或取消勾选部分套装。"
+    elif any_repair_needed and not selected_needs_install:
+        if repair_needs_stage and ctx["runtimeMode"] != "full":
+            ctx["canRepair"] = False
+            ctx["status"] = "版本不支持"
+            ctx["message"] = f"外观部件受损且当前基米 {ctx['gameVersion']} 尚未收录导入模块，请等待新版管理器适配后再重建外观。"
+        elif repair_needs_stage and game_dir is None:
+            ctx["canRepair"] = False
+            ctx["status"] = "缺少游戏本体"
+            ctx["message"] = game_dir_err or "未定位到游戏本体目录，无法重建损坏的外观文件。"
+        else:
+            ctx["canRepair"] = True
+            ctx["status"] = "需修复"
+            only_pose_wipe = not any(st["skinCorrupt"] for st in installed_corrupt) and (
+                any(st["poseCorrupt"] for st in installed_corrupt) or bool(unregistered_peers)
+            )
+            if only_pose_wipe:
+                upd_prefix = (
+                    f"检测到基米已从 {DISPLAY_VERSION_BY_RELEASE.get(prev_rel, prev_rel)} 更新至 {ctx['gameVersion']} 并重置了姿态登记表 config.toml，"
+                    if hajimi_updated
+                    else "检测到基米更新重置了姿态登记表 config.toml，"
+                )
+                extra_peers = (
+                    f"（含另外 {len(unregistered_peers)} 套已装自制皮肤的姿态登记）"
+                    if unregistered_peers
+                    else ""
+                )
+                ctx["message"] = (
+                    f"{upd_prefix}外观、表情与语音文件完好。点击「修复」即可恢复姿态登记{extra_peers}，无需重新导入外观。"
+                )
+            else:
+                ctx["message"] = "检测到部分受管文件缺失或校验不符，点击「修复」即可按签名包校验并还原。"
+    elif selected_needs_install or voice_needs_install:
+        need_stage = selected_install_needs_stage or (any_repair_needed and repair_needs_stage)
+        if need_stage and ctx["runtimeMode"] != "full":
             ctx["canInstall"] = False
-            ctx["canRepair"] = bool(ctx["needsPoseWrite"] or unregistered_peers)
+            ctx["canRepair"] = bool(any_repair_needed and not repair_needs_stage)
             ctx["status"] = "需修复" if ctx["canRepair"] else "版本不支持"
             ctx["message"] = (
-                f"当前基米 {ctx['gameVersion']} 处于兼容模式，暂不支持重导入模型；"
-                + ("但可先点击「修复」恢复丢失的姿态登记。" if ctx["canRepair"] else "请等待新版管理器适配后再升级外观。")
+                f"当前基米 {ctx['gameVersion']} 处于兼容模式，暂不支持导入新模型；"
+                + ("但可先点击「修复」恢复丢失的姿态登记。" if ctx["canRepair"] else "请等待新版管理器适配后再安装或升级外观。")
             )
-        elif ctx["needsSkinStage"] and game_dir is None:
+        elif need_stage and game_dir is None:
             ctx["canInstall"] = False
             ctx["canRepair"] = False
             ctx["status"] = "缺少游戏本体"
-            ctx["message"] = game_dir_err or "未定位到游戏本体目录，无法执行升级导入。"
+            ctx["message"] = game_dir_err or "未定位到游戏本体目录，无法执行外观导入。"
         else:
             ctx["canInstall"] = True
-            ctx["canRepair"] = False
-            ctx["status"] = "待更新"
-            if is_legacy:
-                ctx["message"] = (
-                    f"检测到旧版 {PRODUCT}（第 {slot + 1} 格 · {model}）。点击「更新 / 补装」将沿用原槽位升级为"
-                    f"「{PRODUCT}」v{manifest['version']}，并保留所有其他皮肤与备份。"
+            ctx["canRepair"] = bool(any_repair_needed and (not repair_needs_stage or (ctx["runtimeMode"] == "full" and game_dir is not None)))
+            if not installed_outfits:
+                ctx["status"] = "未安装"
+                plan = "、".join(
+                    f"{st['label']}→第{st['assignedFreeSlot'] + 1}格"
+                    for st in selected_needs_install
+                    if st["assignedFreeSlot"] is not None
                 )
+                ctx["message"] = f"环境校验通过，可一键安装「{PRODUCT}」v{manifest['version']}（{plan}）。"
             else:
-                ctx["message"] = (
-                    f"发现可用离线更新（v{inst_ver} → v{manifest['version']}），将沿用第 {slot + 1} 格原地升级并保留备份。"
-                )
+                ctx["status"] = "待更新"
+                parts_msg = []
+                for st in selected_needs_install:
+                    if not st["installed"]:
+                        parts_msg.append(f"新增「{st['label']}」到第 {st['assignedFreeSlot'] + 1} 格")
+                    else:
+                        parts_msg.append(f"原地升级「{st['label']}」（第 {st['slot'] + 1} 格）")
+                if voice_needs_install:
+                    parts_msg.append("同步日语语音与头像")
+                ctx["message"] = "点击「更新 / 补装」将" + "，并".join(parts_msg) + "；保留其他已装皮肤与完整备份。"
     else:
-        # Same version
-        any_corrupt = ctx["skinCorrupt"] or ctx["poseCorrupt"] or voice_corrupt or bool(unregistered_peers)
-        if any_corrupt:
-            if ctx["needsSkinStage"] and ctx["runtimeMode"] != "full":
-                ctx["canRepair"] = False
-                ctx["status"] = "版本不支持"
-                ctx["message"] = f"外观部件受损且当前基米 {ctx['gameVersion']} 尚未收录导入模块，请等待新版管理器适配后再重建外观。"
-            elif ctx["needsSkinStage"] and game_dir is None:
-                ctx["canRepair"] = False
-                ctx["status"] = "缺少游戏本体"
-                ctx["message"] = game_dir_err or "未定位到游戏本体目录，无法重建损坏的外观文件。"
-            else:
-                ctx["canRepair"] = True
-                ctx["canInstall"] = False
-                ctx["status"] = "需修复"
-                if not ctx["skinCorrupt"] and (ctx["poseCorrupt"] or unregistered_peers):
-                    upd_prefix = (
-                        f"检测到基米已从 {DISPLAY_VERSION_BY_RELEASE.get(prev_rel, prev_rel)} 更新至 {ctx['gameVersion']} 并重置了姿态登记表 config.toml，"
-                        if hajimi_updated
-                        else "检测到基米更新重置了姿态登记表 config.toml，"
-                    )
-                    extra_peers = (
-                        f"（含另外 {len(unregistered_peers)} 套已装自制皮肤的姿态登记）"
-                        if unregistered_peers
-                        else ""
-                    )
-                    ctx["message"] = (
-                        f"{upd_prefix}外观、表情与语音文件完好。点击「修复」即可秒速恢复姿态登记{extra_peers}，无需重新导入外观。"
-                    )
-                else:
-                    ctx["message"] = "检测到部分受管文件缺失或校验不符，点击「修复」即可按签名包校验并还原。"
-        elif voice_needs_install:
-            ctx["canInstall"] = True
-            ctx["canRepair"] = False
-            ctx["status"] = "待更新"
-            ctx["message"] = f"外观与姿态均已完整，可点击「更新 / 补装」同步「{PRODUCT}」日语语音与渲染头像。"
+        ctx["canInstall"] = False
+        ctx["canRepair"] = False
+        if not installed_outfits:
+            ctx["status"] = "未安装"
+            ctx["message"] = "请勾选要安装的内容。"
         else:
-            ctx["canInstall"] = False
-            ctx["canRepair"] = False
             ctx["status"] = "已安装"
             compat_tail = "（新版本兼容模式核验通过）" if ctx["runtimeMode"] != "full" else ""
+            done_desc = "、".join(f"{st['label']}(第{st['slot'] + 1}格·{7900 + st['slot']})" for st in installed_outfits)
             ctx["message"] = (
-                f"「{PRODUCT}」v{manifest['version']} 已完整安装于第 {slot + 1} 格（{model}），全部受管文件校验通过{compat_tail}。"
-                "当前为离线管理模式，如需新版请选择 .ccpack 离线更新包。"
+                f"「{PRODUCT}」v{ctx['installedVersion']} 已完整安装：{done_desc}，全部受管文件校验通过{compat_tail}。"
             )
 
     return ctx
@@ -1730,6 +2044,9 @@ def _append_voice_row(
     is_downgrade: bool = False,
 ) -> None:
     st = voice_info["state"]
+    if st=="external":
+        ctx["items"].append({"name":"语音","state":"保留","detail":voice_info["detail"]})
+        return
     suffix = "（当前衣柜已选用）" if voice_in_use else ""
     if st == "ok":
         ctx["items"].append({"name": "日语语音与头像", "state": "正常", "detail": voice_info["detail"] + suffix})
@@ -1741,7 +2058,7 @@ def _append_voice_row(
                 {
                     "name": "日语语音与头像",
                     "state": "正常",
-                    "detail": f"保留现有旧版语音（勾选「同时安装日语语音」可统一更名为 {PRODUCT} 并更换渲染头像）" + suffix,
+                    "detail": f"保留现有旧版语音（勾选「日语语音」可统一更名为 {PRODUCT} 并更换渲染头像）" + suffix,
                 }
             )
     elif st == "outdated":
@@ -1752,7 +2069,7 @@ def _append_voice_row(
     elif st == "absent":
         n_clips = (ctx["manifest"] or {}).get("voice", {}).get("clipCount", 64)
         detail = (
-            f"已勾选同时安装日语语音（{n_clips} 段）与渲染头像，安装后在衣柜语音列表手选「{PRODUCT}」"
+            f"已勾选同时安装日语语音（{n_clips} 段，全套装共用）与渲染头像，安装后在衣柜语音列表手选「{PRODUCT}」"
             if with_voice
             else "未安装（当前未勾选语音安装，可随时勾选补装）"
         )
@@ -1775,17 +2092,18 @@ def stage_skin_import(
     app: Path,
     import_dll_name: str,
     game_dir: Path,
-    pack_path: Path,
-    manifest: dict[str, Any],
+    outfit_meta: dict[str, Any],
     target_slot: int,
+    library,
 ) -> tuple[dict[str, bytes], dict[str, Any]]:
     """Run native SkinService.UserImport in an isolated CC-stage-* temp dir and verify every hash."""
     import_dll = ROOT / import_dll_name
     assert_no_reparse(import_dll)
     assert_no_reparse(BRIDGE_EXE)
 
-    skin_meta = manifest["skin"]
+    skin_meta = outfit_meta["skin"]
     expected_slot = skin_meta["slots"][str(target_slot)]
+    expected_name = skin_meta["name"]
     model = 7900 + target_slot
 
     def seed_fixture(s: int) -> dict[str, Any]:
@@ -1827,11 +2145,7 @@ def stage_skin_import(
             us_path.write_bytes(encode_user_skins(seed_rows))
 
         tmp_zip = stage_root / "skin.zip"
-        with zipfile.ZipFile(pack_path, "r") as z:
-            zip_bytes = z.read(skin_meta["zipFile"])
-        if sha256_bytes(zip_bytes) != skin_meta["zipSha256"]:
-            raise ManagerError("提取的外观包哈希异常。")
-        tmp_zip.write_bytes(zip_bytes)
+        tmp_zip.write_bytes(library.skin(outfit_meta))
 
         cmd = [
             str(BRIDGE_EXE),
@@ -1853,22 +2167,22 @@ def stage_skin_import(
         )
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-            raise ManagerError(f"原生外观导入校验失败：{err_msg}")
+            raise ManagerError(f"「{expected_name}」原生外观导入校验失败：{err_msg}")
 
         staged_us_path = stage_data / "Skins" / "_user" / "user-skins.json"
         _, staged_rows = read_user_skins(staged_us_path)
         matches = [r for r in staged_rows if r["slot"] == target_slot]
         if len(matches) != 1:
-            raise ManagerError("隔离导入结果缺少目标槽位记录。")
+            raise ManagerError(f"「{expected_name}」隔离导入结果缺少目标槽位记录。")
         row = matches[0]
         if (
             row["model"] != model
-            or row["name"] != PRODUCT
+            or row["name"] != expected_name
             or row.get("print") != skin_meta["print"]
-            or row.get("glow") != skin_meta["glow"]
-            or row.get("partInfo") != skin_meta.get("partInfo")
+            or bool(row.get("glow", False)) != bool(skin_meta.get("glow", False))
+            or (row.get("partInfo") or {}) != (skin_meta.get("partInfo") or {})
         ):
-            raise ManagerError("隔离导入生成的清单元数据与签名包不符。")
+            raise ManagerError(f"「{expected_name}」隔离导入生成的清单元数据与签名包不符。")
 
         outputs: dict[str, bytes] = {}
         own = stage_data / "Skins" / "_user"
@@ -1936,7 +2250,6 @@ def apply_transaction(
     bfiles = bdir / "files"
     bfiles.mkdir(parents=True, exist_ok=True)
 
-    # Filter out no-op writes where disk already has exact same bytes (or already absent for deletes)
     effective: list[tuple[str, str, Path, bytes | None]] = []
     for rel, new_bytes in sorted(data_ops.items()):
         target = data_dir / rel
@@ -2005,7 +2318,6 @@ def apply_transaction(
                 atomic_write_bytes(target, new_bytes)
             applied.append((entry, target))
 
-        # Verify every post-hash on disk
         for entry, (_scope, _rel, target, _new_bytes) in zip(entries, effective):
             want = entry["post_sha256"]
             if want is None:
@@ -2015,7 +2327,6 @@ def apply_transaction(
                 if not target.is_file() or sha256_file(target) != want:
                     raise ManagerError(f"写后复核失败，哈希不一致：{entry['rel']}")
 
-        # Re-validate critical manifests if touched
         touched_rels = {e["rel"] for e in entries if e["scope"] == "data"}
         if "Skins/_user/user-skins.json" in touched_rels:
             read_user_skins(data_dir / "Skins/_user/user-skins.json")
@@ -2027,7 +2338,6 @@ def apply_transaction(
         atomic_write_bytes(state_dir / "latest-backup.txt", (bid + "\n").encode("utf-8"))
         return bdir
     except Exception:
-        # Roll back already-applied entries safely
         for entry, target in reversed(applied):
             try:
                 if entry["existed"] and entry["backup_file"]:
@@ -2048,6 +2358,58 @@ def apply_transaction(
         raise
 
 
+def _slot_summary_text(outfits_state: list[dict[str, Any]]) -> str:
+    installed = [st for st in outfits_state if st["installed"] and st["slot"] is not None]
+    if len(installed) == 1:
+        s = installed[0]["slot"]
+        return f"第 {s + 1} 格 · {7900 + s}"
+    if len(installed) == 2:
+        return " · ".join(f"{st['label']} #{st['slot'] + 1}({7900 + st['slot']})" for st in installed)
+    if len(installed) > 2:
+        slots_s = "/".join(f"#{st['slot'] + 1}" for st in installed)
+        return f"已装 {len(installed)}/{len(outfits_state)} 套（{slots_s}）"
+    planned = [st for st in outfits_state if st["selected"] and st["assignedFreeSlot"] is not None]
+    if len(planned) == 1:
+        s = planned[0]["assignedFreeSlot"]
+        return f"可用第 {s + 1} 格 · {7900 + s}"
+    if 1 < len(planned) <= 3:
+        slots_s = "/".join(str(st["assignedFreeSlot"] + 1) for st in planned)
+        return f"可用第 {slots_s} 格"
+    if len(planned) > 3:
+        return f"将装 {len(planned)} 套（第 {planned[0]['assignedFreeSlot'] + 1} 格起）"
+    return ""
+
+
+def _serialize_outfits_summary(outfits_state: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    res = []
+    for st in outfits_state:
+        slot = st["slot"]
+        fs = st["assignedFreeSlot"]
+        if slot is not None:
+            stext = f"第 {slot + 1} 格 · {7900 + slot}"
+        elif fs is not None:
+            stext = f"可用第 {fs + 1} 格 · {7900 + fs}"
+        else:
+            stext = "无空位"
+        res.append(
+            {
+                "id": st["id"],
+                "label": st["label"],
+                "displayName": st["displayName"],
+                "selected": bool(st["selected"]),
+                "installed": bool(st["installed"]),
+                "managed": bool(st["managed"]),
+                "slot": slot if slot is not None else -1,
+                "slotText": stext,
+                "state": st["summaryState"],
+                "upgrade": bool(st["isUpgrade"]),
+                "damaged": bool(st["skinCorrupt"] or st["poseCorrupt"]),
+                "feature": st["meta"].get("amFeature", ""),
+            }
+        )
+    return res
+
+
 def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
     if ctx["running"]:
         raise ManagerError(
@@ -2064,76 +2426,140 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
     pack_path: Path = ctx["packPath"]
     manifest: dict[str, Any] = ctx["manifest"]
     with_voice: bool = ctx["withVoice"]
-    skin_meta = manifest["skin"]
-    pose_meta = manifest["pose"]
     voice_meta = manifest["voice"]
-
-    target_slot = ctx["slot"] if ctx["slot"] is not None else ctx["freeSlot"]
-    if target_slot is None:
-        raise ManagerError("没有可用自制槽位（30 格已满）。")
-    model = 7900 + target_slot
 
     data_ops: dict[str, bytes | None] = {}
     logs: list[str] = []
 
-    # 1. Skin staging if needed
-    existing_rows = list(ctx["userSkinsRows"])
-    skin_staged = False
-    if ctx["needsSkinStage"]:
-        if ctx["runtimeMode"] != "full":
-            if action == "repair" and (ctx["needsPoseWrite"] or ctx.get("unregisteredPeers")):
-                logs.append("新版本兼容模式：保留现有外观文件，仅恢复姿态登记与语音配置。")
-            else:
-                raise ManagerError(f"当前基米 {ctx['gameVersion']} 尚未收录导入模块，无法执行模型重导入。")
-        else:
-            if ctx["gameDir"] is None:
-                raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
-            logs.append(f"在隔离目录执行第 {target_slot + 1} 格（{model}）原生导入与哈希核对…")
-            staged_files, new_row = stage_skin_import(
-                app=app,
-                import_dll_name=ctx["importDllName"],
-                game_dir=ctx["gameDir"],
-                pack_path=pack_path,
-                manifest=manifest,
-                target_slot=target_slot,
-            )
-            # Safety check: if existing material file exists with different hash and referenced by other skins, refuse
-            other_rows = [r for r in existing_rows if r["slot"] != target_slot]
-            for m in skin_meta.get("materials", []):
-                rel = f"Skins/_user/materials/{m['key']}.matbin"
-                mp = data_dir / rel
-                if mp.is_file() and sha256_file(mp) != m["sha256"]:
-                    used_by_other = any(
-                        om.get("key") == m["key"] for r in other_rows for om in r.get("materials", [])
-                    )
-                    if used_by_other:
-                        raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
+    rows_by_slot: dict[int, dict[str, Any]] = {r["slot"]: r for r in ctx["userSkinsRows"]}
+    user_skins_changed = False
 
-            data_ops.update(staged_files)
-            updated_rows = [*other_rows, new_row]
-            data_ops["Skins/_user/user-skins.json"] = encode_user_skins(updated_rows)
-            skin_staged = True
-            logs.append(f"第 {target_slot + 1} 格（{model}）8 个部件、材质与表情文件全部通过签名校验。")
-    else:
-        logs.append(f"第 {target_slot + 1} 格（{model}）外观与表情文件均已完整，跳过重复写入。")
-
-    # 2. Pose profile + config.toml (including recovering other installed custom skins' wiped config.toml entries!)
-    pose_rel = f"Runtime/Native/SponsorPose/pose-retarget/{pose_meta['file']}"
     cfg_rel = "Runtime/Native/SponsorPose/pose-retarget/config.toml"
-    with zipfile.ZipFile(pack_path, "r") as z:
-        pose_bytes = build_pose_bytes(z.read(pose_meta["templateFile"]), target_slot)
-    pose_sha = sha256_bytes(pose_bytes)
     cur_cfg_bytes = (data_dir / cfg_rel).read_bytes()
     cfg_changed = False
-    if ctx["needsPoseWrite"]:
-        data_ops[pose_rel] = pose_bytes
-        cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, pose_meta["file"], pose_sha)
-        cfg_changed = True
-        logs.append(f"已准备姿态配置 {pose_meta['file']}（绑定 {model} 全部 10 名英雄）并保留原有其他配置。")
-    else:
-        pose_sha = sha256_file(data_dir / pose_rel)
-        logs.append("CC皮肤姿态配置与 config.toml 已一致，保持原样。")
 
+    # Preserve existing receipt entries for outfits untouched in this operation
+    prev_receipt = ctx["receipt"] or {}
+    new_receipt_outfits: dict[str, Any] = dict(prev_receipt.get("outfits", {}))
+    processed_labels: list[str] = []
+
+    library = None
+    def participates(st):
+        if action == "repair":
+            return st["installed"] and (st["skinCorrupt"] or st["poseCorrupt"])
+        return st["selected"]
+    chosen = [s for s in ctx["outfitsState"] if participates(s)]
+    def on_part(label, part, count):
+        phase = 7 + int(80 * (index + (part/(count+1))) / len(chosen))
+        progress(f"正在还原 {label}  ·  {part} / {count}" if part<count else f"正在导入 {label}", phase)
+
+    with zipfile.ZipFile(pack_path, "r") as zf:
+        for index, st in enumerate(chosen):
+            oid = st["id"]
+            om = st["meta"]
+            sm = om["skin"]
+            pm = om["pose"]
+
+            target_slot = st["slot"] if st["slot"] is not None else st["assignedFreeSlot"]
+            if target_slot is None:
+                raise ManagerError(f"套装「{st['label']}」没有可用自制槽位（30 格已满）。")
+            model = 7900 + target_slot
+
+            staged_this = False
+            if st["needsSkinStage"]:
+                if ctx["runtimeMode"] != "full":
+                    if action == "repair" and (st["needsPoseWrite"] or ctx.get("unregisteredPeers")):
+                        logs.append(f"新版本兼容模式：保留「{st['label']}」现有外观文件，仅恢复姿态登记。")
+                    else:
+                        raise ManagerError(f"当前基米 {ctx['gameVersion']} 尚未收录导入模块，无法导入「{st['label']}」。")
+                else:
+                    if ctx["gameDir"] is None:
+                        raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
+                    logs.append(f"正在隔离导入「{st['label']}」（{sm['name']}）到第 {target_slot + 1} 格（{model}）…")
+                    if library is None:
+                        library = stream_module().Library(zf, manifest, ctx["gameDir"], ROOT/"runtime", on_part)
+                    staged_files, new_row = stage_skin_import(
+                        library=library,
+                        app=app,
+                        import_dll_name=ctx["importDllName"],
+                        game_dir=ctx["gameDir"],
+                        outfit_meta=om,
+                        target_slot=target_slot,
+                    )
+                    other_rows = [r for s, r in rows_by_slot.items() if s != target_slot]
+                    for m in sm.get("materials", []):
+                        rel = f"Skins/_user/materials/{m['key']}.matbin"
+                        mp = data_dir / rel
+                        if mp.is_file() and sha256_file(mp) != m["sha256"]:
+                            used_by_other = any(
+                                om2.get("key") == m["key"] for r in other_rows for om2 in r.get("materials", [])
+                            )
+                            if used_by_other:
+                                raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
+
+                    # Five outfits have their legs on BD. Retire only the two
+                    # verified leg pieces belonging to the previously managed outfit.
+                    prev = rows_by_slot.get(target_slot)
+                    proof = st.get("receipt") or {}
+                    if prev and "lg" in prev.get("parts",[]) and "lg" not in new_row["parts"]:
+                        if prev.get("model") != model or prev.get("source") != sm["sourceModel"]:
+                            raise ManagerError("旧腿部文件归属不明，已停止更新。")
+                        known = {v["name"]: v["sha256"] for v in prev["files"]}
+                        for suffix in ("","_l"):
+                            leaf = f"lg_m_{model}{suffix}.partsbnd.dcx"
+                            rel = "Skins/_user/content/parts/" + leaf
+                            fp = data_dir / rel
+                            if not fp.exists():
+                                continue
+                            assert_no_reparse(fp)
+                            if (not fp.is_file() or sha256_file(fp) != known.get(leaf)
+                                    or any(x.get("name")==leaf for r in other_rows for x in r.get("files",[]))
+                                    or (proof and proof.get("skinFiles",{}).get(leaf) != known.get(leaf))):
+                                raise ManagerError(f"旧腿部文件已被修改或占用，已保留原文件并停止更新（{leaf}）。")
+                            data_ops[rel] = None
+                        logs.append(f"「{st['label']}」腿和鞋已合入主体，旧部件纳入撤销备份。")
+                    data_ops.update(staged_files)
+                    rows_by_slot[target_slot] = new_row
+                    user_skins_changed = True
+                    staged_this = True
+                    logs.append(f"「{st['label']}」第 {target_slot + 1} 格（{model}）{len(new_row['files'])} 个部件与表情文件全部通过签名校验。")
+            else:
+                logs.append(f"「{st['label']}」第 {target_slot + 1} 格（{model}）外观与表情文件均已完整，跳过重复写入。")
+
+            pose_rel = f"Runtime/Native/SponsorPose/pose-retarget/{pm['file']}"
+            pose_bytes = build_pose_bytes(zf.read(pm["templateFile"]), target_slot)
+            pose_sha = sha256_bytes(pose_bytes)
+            if st["needsPoseWrite"]:
+                data_ops[pose_rel] = pose_bytes
+                cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, pm["file"], pose_sha)
+                cfg_changed = True
+                logs.append(f"已准备「{st['label']}」姿态配置 {pm['file']}（绑定 {model} 全部 10 名英雄）。")
+            else:
+                pose_sha = sha256_file(data_dir / pose_rel)
+                logs.append(f"「{st['label']}」姿态配置与 config.toml 已一致，保持原样。")
+
+            expected_slot = sm["slots"][str(target_slot)]
+            o_ver = (
+                manifest["version"]
+                if (staged_this or not st["needsSkinStage"])
+                else ((st["receipt"] or {}).get("version") or manifest["version"])
+            )
+            new_receipt_outfits[oid] = {
+                "version": o_ver,
+                "slot": target_slot,
+                "model": model,
+                "skinPrint": sm["print"],
+                "skinFiles": {k: v["sha256"] for k, v in expected_slot["files"].items()},
+                "faceFile": {f"{model}.bin": expected_slot["faceSha256"]},
+                "materialFiles": {f"{m['key']}.matbin": m["sha256"] for m in sm.get("materials", [])},
+                "poseFile": {pm["file"]: pose_sha},
+            }
+            processed_labels.append(f"{st['label']}(第{target_slot + 1}格·{model})")
+
+    if user_skins_changed:
+        data_ops["Skins/_user/user-skins.json"] = encode_user_skins(list(rows_by_slot.values()))
+
+    # Recover any other custom skins' wiped poses
     peers = ctx.get("unregisteredPeers") or []
     if peers:
         for peer in peers:
@@ -2146,9 +2572,7 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
     if cfg_changed:
         data_ops[cfg_rel] = cur_cfg_bytes
 
-    # 3. Voice + icon if requested
-    voice_rel = f"Skins/_voices/{voice_meta['nrvoiceName']}"
-    icon_rel = f"Runtime/Native/WardrobePanel/WardrobePanel/icons/{voice_meta['iconName']}"
+    # Shared voice + icon
     voice_installed_after = bool(ctx["voiceInfo"]["state"] == "ok")
     voice_files_receipt: dict[str, str] = {}
     if voice_installed_after:
@@ -2156,12 +2580,11 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
             voice_meta["nrvoiceName"]: voice_meta["nrvoiceSha256"],
             voice_meta["iconName"]: voice_meta["iconSha256"],
         }
-    elif ctx["receipt"] and ctx["receipt"].get("voiceInstalled") and not with_voice:
-        # Preserve existing voice tracking when checkbox unchecked
+    elif prev_receipt.get("voiceInstalled") and not with_voice:
         voice_installed_after = True
-        voice_files_receipt = dict(ctx["receipt"].get("voiceFiles", {}))
+        voice_files_receipt = dict(prev_receipt.get("voiceFiles", {}))
 
-    if ctx["needsVoiceWrite"]:
+    if ctx["needsVoiceWrite"] and (action == "install" or ctx["voiceInfo"]["state"] == "corrupt"):
         if ctx["voiceInfo"]["state"] == "conflict":
             raise ManagerError("检测到语音或图标冲突：" + ctx["voiceInfo"]["detail"])
         if ctx["voiceInfo"]["state"] == "unsupported":
@@ -2169,6 +2592,8 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
         with zipfile.ZipFile(pack_path, "r") as z:
             v_bytes = z.read(voice_meta["nrvoiceFile"])
             i_bytes = z.read(voice_meta["iconFile"])
+        voice_rel = f"Skins/_voices/{voice_meta['nrvoiceName']}"
+        icon_rel = f"Runtime/Native/WardrobePanel/WardrobePanel/icons/{voice_meta['iconName']}"
         data_ops[voice_rel] = v_bytes
         data_ops[icon_rel] = i_bytes
         voice_installed_after = True
@@ -2176,65 +2601,56 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
             voice_meta["nrvoiceName"]: sha256_bytes(v_bytes),
             voice_meta["iconName"]: sha256_bytes(i_bytes),
         }
-        logs.append(f"已准备日语语音 {voice_meta['nrvoiceName']}（名称：{PRODUCT}）与渲染头像 {voice_meta['iconName']}。")
+        logs.append(f"已准备日语语音 {voice_meta['nrvoiceName']}（名称：{PRODUCT}，全套装共用）与渲染头像 {voice_meta['iconName']}。")
 
-    # Build receipt
-    expected_slot = skin_meta["slots"][str(target_slot)]
-    receipt_version = (
-        manifest["version"]
-        if (skin_staged or not ctx["needsSkinStage"])
-        else (ctx["receipt"].get("version", manifest["version"]) if ctx["receipt"] else ctx["installedVersion"])
-    )
+    # Keep overall receipt version consistent
+    any_full_version = any(v.get("version") == manifest["version"] for v in new_receipt_outfits.values())
+    receipt_version = manifest["version"] if (any_full_version or not new_receipt_outfits) else str(prev_receipt.get("version", manifest["version"]))
+
     receipt = {
-        "schema": "CCSkin.Receipt.v1",
+        "schema": "CCSkin.Receipt.v2",
         "product": PRODUCT,
         "id": PACK_ID,
         "app": str(app),
         "releaseId": ctx["releaseId"],
         "launcherVersion": ctx["launcherVersion"],
         "version": receipt_version,
-        "variant": manifest.get("variant", "glow-switch"),
+        "variant": manifest.get("variant", "multi-outfit"),
         "packSha256": ctx["packSha256"],
-        "slot": target_slot,
-        "model": model,
-        "skinPrint": skin_meta["print"],
-        "skinFiles": {k: v["sha256"] for k, v in expected_slot["files"].items()},
-        "faceFile": {f"{model}.bin": expected_slot["faceSha256"]},
-        "materialFiles": {f"{m['key']}.matbin": m["sha256"] for m in skin_meta.get("materials", [])},
-        "poseFile": {pose_meta["file"]: pose_sha},
+        "outfits": new_receipt_outfits,
         "voiceInstalled": voice_installed_after,
         "voiceFiles": voice_files_receipt,
         "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
+    library = None
+    progress("正在备份并写入已校验的文件", 90)
+    commit_guard(ctx)
     bdir = apply_transaction(app, state_dir, action, data_ops, receipt)
+    progress("正在复核游戏内的文件与槽位", 96)
     logs.append(f"变更已提交并通过写后复核，备份保存于：{bdir}")
+
+    post_ctx = analyze(
+        app=app,
+        pack_path=pack_path,
+        with_voice=with_voice,
+        state_dir=state_dir,
+        selected_outfits_arg=ctx.get("selectedOutfitsArg", "all"),
+        test_ignore_running=bool(ctx.get("testIgnoreRunning", False)),
+        full=False,
+    )
+
+    summary_txt = "、".join(processed_labels) if processed_labels else PRODUCT
     msg = (
-        f"已完成「{PRODUCT}」v{manifest['version']} 的修复（第 {target_slot + 1} 格 · {model}）。"
+        f"已完成「{PRODUCT}」v{receipt_version} 的修复（{summary_txt}）。"
         if action == "repair"
-        else f"已完成「{PRODUCT}」v{manifest['version']} 的安装 / 更新（第 {target_slot + 1} 格 · {model}）。"
+        else f"已完成「{PRODUCT}」v{receipt_version} 的安装 / 更新（{summary_txt}）。"
     )
     if peers:
         msg += f"同时已恢复另外 {len(peers)} 套自制皮肤的姿态登记。"
-    if ctx["needsVoiceWrite"]:
+    if ctx["needsVoiceWrite"] and voice_installed_after:
         msg += f"如需启用日语语音，请进游戏衣柜手选「{PRODUCT}」。"
-    return {
-        "ok": True,
-        "message": msg,
-        "app": str(app),
-        "gameVersion": ctx["gameVersion"],
-        "installedVersion": manifest["version"],
-        "packageVersion": manifest["version"],
-        "status": "完成",
-        "slot": f"第 {target_slot + 1} 格 · {model}",
-        "voice": voice_installed_after,
-        "canInstall": False,
-        "canRepair": False,
-        "canUninstall": True,
-        "canUndo": True,
-        "items": [],
-        "logs": logs,
-    }
+    return action_report(post_ctx, "完成", msg, logs)
 
 
 def do_uninstall(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -2249,71 +2665,86 @@ def do_uninstall(ctx: dict[str, Any]) -> dict[str, Any]:
     data_dir = app / "Data"
     state_dir: Path = ctx["stateDir"]
     manifest: dict[str, Any] = ctx["manifest"]
-    skin_meta = manifest["skin"]
-    pose_meta = manifest["pose"]
     voice_meta = manifest["voice"]
 
-    slot = ctx["slot"]
-    model = 7900 + slot if slot is not None else None
+    to_remove = [st for st in ctx["outfitsState"] if st["selected"] and st["managed"]]
+    remaining_managed = [st for st in ctx["outfitsState"] if st["managed"] and st not in to_remove]
+    remove_voice = (not remaining_managed) and bool(ctx["voiceInfo"] and ctx["voiceInfo"]["managed"])
+
     menu_dir = data_dir / "Runtime" / "Native" / "WardrobePanel" / "WardrobePanel"
-    skin_used, voice_used = check_wardrobe_references(menu_dir, model, int(voice_meta["id"]))
-    if skin_used or voice_used:
-        parts = []
-        if skin_used:
-            parts.append(f"外观槽位 {model}")
-        if voice_used:
-            parts.append(f"语音 {voice_meta['id']}")
+    rem_models = [7900 + st["slot"] for st in to_remove if st["slot"] is not None]
+    used_models, voice_used = check_wardrobe_references(menu_dir, rem_models, int(voice_meta["id"]))
+    guard_parts = []
+    if used_models:
+        guard_parts.append("外观槽位 " + "、".join(str(m) for m in sorted(used_models)))
+    if remove_voice and voice_used:
+        guard_parts.append(f"语音 {voice_meta['id']}")
+    if guard_parts:
         raise ManagerError(
-            f"衣柜搭配中仍引用着 {' 与 '.join(parts)}。请先在游戏内换回原装和英雄原声、退出游戏后再卸载。"
+            f"衣柜搭配中仍引用着 {' 与 '.join(guard_parts)}。请先在游戏内换回原装和英雄原声、退出游戏后再卸载。"
         )
 
     data_ops: dict[str, bytes | None] = {}
     logs: list[str] = []
 
-    # 1. Remove skin row & files
-    if slot is not None:
-        other_rows = [r for r in ctx["userSkinsRows"] if r["slot"] != slot]
-        if len(other_rows) != len(ctx["userSkinsRows"]):
-            data_ops["Skins/_user/user-skins.json"] = encode_user_skins(other_rows)
-        expected_slot = skin_meta["slots"][str(slot)]
-        for fname in expected_slot["files"]:
-            rel = f"Skins/_user/content/parts/{fname}"
-            if (data_dir / rel).exists():
-                data_ops[rel] = None
-        face_rel = f"Skins/_user/faces/{model}.bin"
-        if (data_dir / face_rel).exists():
-            data_ops[face_rel] = None
-        # Only remove material if NO OTHER skin references it
-        for m in skin_meta.get("materials", []):
-            still_used = any(om.get("key") == m["key"] for r in other_rows for om in r.get("materials", []))
-            mat_rel = f"Skins/_user/materials/{m['key']}.matbin"
-            if not still_used and (data_dir / mat_rel).exists():
-                data_ops[mat_rel] = None
-        logs.append(f"已规划移除第 {slot + 1} 格（{model}）的受管部件、表情与未共享材质。")
+    remove_slots = {st["slot"] for st in to_remove if st["slot"] is not None}
+    other_rows = [r for r in ctx["userSkinsRows"] if r["slot"] not in remove_slots]
+    if len(other_rows) != len(ctx["userSkinsRows"]):
+        data_ops["Skins/_user/user-skins.json"] = encode_user_skins(other_rows)
 
-    # 2. Remove pose profile & config.toml entry (only if ours, or dangling entry from our receipt)
-    pose_rel = f"Runtime/Native/SponsorPose/pose-retarget/{pose_meta['file']}"
     cfg_rel = "Runtime/Native/SponsorPose/pose-retarget/config.toml"
-    pose_path = data_dir / pose_rel
-    orig_cfg = (data_dir / cfg_rel).read_bytes()
-    cfg_has_ours = any(
-        str(p.get("file", "")).casefold() == pose_meta["file"].casefold()
-        for p in parse_pose_config(data_dir / cfg_rel).get("profiles", [])
-    )
-    if pose_path.is_file() and is_legacy_pose_ours(
-        pose_path, pose_meta["targetBoneNamesSha256"], pose_meta["internalName"]
-    ):
-        data_ops[pose_rel] = None
-        if cfg_has_ours:
-            data_ops[cfg_rel] = update_config_toml_bytes(orig_cfg, pose_meta["file"], None)
-        logs.append(f"已规划移除姿态配置 {pose_meta['file']} 及对应 config.toml 登记。")
-    elif not pose_path.exists() and cfg_has_ours and ctx["receipt"] is not None:
-        data_ops[cfg_rel] = update_config_toml_bytes(orig_cfg, pose_meta["file"], None)
-        logs.append(f"已规划清理 config.toml 中残留的 {pose_meta['file']} 登记。")
+    cur_cfg_bytes = (data_dir / cfg_rel).read_bytes()
+    cfg_changed = False
+    cfg_profiles_now = parse_pose_config(data_dir / cfg_rel).get("profiles", [])
 
-    # 3. Remove managed voice & icon
-    voice_info = ctx["voiceInfo"]
-    if voice_info and voice_info["managed"]:
+    prev_receipt = ctx["receipt"] or {}
+    kept_receipt_outfits = dict(prev_receipt.get("outfits", {}))
+    removed_labels: list[str] = []
+
+    for st in to_remove:
+        oid = st["id"]
+        om = st["meta"]
+        sm = om["skin"]
+        pm = om["pose"]
+        slot = st["slot"]
+        kept_receipt_outfits.pop(oid, None)
+        removed_labels.append(st["label"])
+
+        if slot is not None:
+            model = 7900 + slot
+            expected_slot = sm["slots"][str(slot)]
+            for fname in expected_slot["files"]:
+                rel = f"Skins/_user/content/parts/{fname}"
+                if (data_dir / rel).exists():
+                    data_ops[rel] = None
+            face_rel = f"Skins/_user/faces/{model}.bin"
+            if (data_dir / face_rel).exists():
+                data_ops[face_rel] = None
+            for m in sm.get("materials", []):
+                still_used = any(om2.get("key") == m["key"] for r in other_rows for om2 in r.get("materials", []))
+                mat_rel = f"Skins/_user/materials/{m['key']}.matbin"
+                if not still_used and (data_dir / mat_rel).exists():
+                    data_ops[mat_rel] = None
+            logs.append(f"已规划移除「{st['label']}」第 {slot + 1} 格（{model}）部件、表情与未共享材质。")
+
+        pose_rel = f"Runtime/Native/SponsorPose/pose-retarget/{pm['file']}"
+        pose_path = data_dir / pose_rel
+        cfg_has_ours = any(str(p.get("file", "")).casefold() == pm["file"].casefold() for p in cfg_profiles_now)
+        if pose_path.is_file() and is_legacy_pose_ours(pose_path, pm["targetBoneNamesSha256"], pm["internalName"]):
+            data_ops[pose_rel] = None
+            if cfg_has_ours:
+                cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, pm["file"], None)
+                cfg_changed = True
+            logs.append(f"已规划移除姿态配置 {pm['file']} 及对应 config.toml 登记。")
+        elif not pose_path.exists() and cfg_has_ours and st["receipt"] is not None:
+            cur_cfg_bytes = update_config_toml_bytes(cur_cfg_bytes, pm["file"], None)
+            cfg_changed = True
+            logs.append(f"已规划清理 config.toml 中残留的 {pm['file']} 登记。")
+
+    if cfg_changed:
+        data_ops[cfg_rel] = cur_cfg_bytes
+
+    if remove_voice:
         v_rel = f"Skins/_voices/{voice_meta['nrvoiceName']}"
         i_rel = f"Runtime/Native/WardrobePanel/WardrobePanel/icons/{voice_meta['iconName']}"
         if (data_dir / v_rel).exists():
@@ -2322,25 +2753,44 @@ def do_uninstall(ctx: dict[str, Any]) -> dict[str, Any]:
             data_ops[i_rel] = None
         logs.append(f"已规划移除受管日语语音与头像图标（{voice_meta['id']}）。")
 
-    bdir = apply_transaction(app, state_dir, "uninstall", data_ops, None)
+    if remaining_managed or (prev_receipt.get("voiceInstalled") and not remove_voice):
+        new_receipt: dict[str, Any] | None = {
+            "schema": "CCSkin.Receipt.v2",
+            "product": PRODUCT,
+            "id": PACK_ID,
+            "app": str(app),
+            "releaseId": ctx["releaseId"],
+            "launcherVersion": ctx["launcherVersion"],
+            "version": prev_receipt.get("version", manifest["version"]),
+            "variant": prev_receipt.get("variant", manifest.get("variant", "multi-outfit")),
+            "packSha256": prev_receipt.get("packSha256", ctx["packSha256"]),
+            "outfits": kept_receipt_outfits,
+            "voiceInstalled": bool(prev_receipt.get("voiceInstalled") or (ctx["voiceInfo"]["state"] == "ok")),
+            "voiceFiles": dict(prev_receipt.get("voiceFiles", {})),
+            "updatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    else:
+        new_receipt = None
+
+    commit_guard(ctx)
+    bdir = apply_transaction(app, state_dir, "uninstall", data_ops, new_receipt)
     logs.append(f"卸载完成，完整备份已保存（可点击「撤销上次变更」恢复）：{bdir}")
-    return {
-        "ok": True,
-        "message": f"已卸载「{PRODUCT}」受管外观、姿态与语音，其他皮肤及配置保持原样。",
-        "app": str(app),
-        "gameVersion": ctx["gameVersion"],
-        "installedVersion": "未安装",
-        "packageVersion": manifest["version"],
-        "status": "已卸载",
-        "slot": "",
-        "voice": False,
-        "canInstall": True,
-        "canRepair": False,
-        "canUninstall": False,
-        "canUndo": True,
-        "items": [],
-        "logs": logs,
-    }
+    post_ctx = analyze(
+        app=app,
+        pack_path=ctx["packPath"],
+        with_voice=ctx["withVoice"],
+        state_dir=state_dir,
+        selected_outfits_arg=ctx.get("selectedOutfitsArg", "all"),
+        test_ignore_running=bool(ctx.get("testIgnoreRunning", False)),
+        full=False,
+    )
+    rem_desc = "、".join(removed_labels) if removed_labels else "受管语音"
+    kept_desc = (
+        "，保留" + "、".join(st["label"] for st in remaining_managed)
+        if remaining_managed
+        else "，其他皮肤及配置保持原样"
+    )
+    return action_report(post_ctx, "已卸载", f"已卸载「{rem_desc}」{kept_desc}。", logs)
 
 
 def do_undo(app: Path, state_dir: Path, test_ignore_running: bool = False) -> dict[str, Any]:
@@ -2357,7 +2807,6 @@ def do_undo(app: Path, state_dir: Path, test_ignore_running: bool = False) -> di
         raise ManagerError(detail or "没有可安全撤销的备份记录。")
 
     entries = meta.get("entries", [])
-    # Verify backup payload integrity first
     for entry in entries:
         if entry["existed"]:
             bf = bdir / entry["backup_file"]
@@ -2365,27 +2814,23 @@ def do_undo(app: Path, state_dir: Path, test_ignore_running: bool = False) -> di
                 raise ManagerError(f"备份文件损坏，已停止撤销：{entry['rel']}")
 
     restored: list[tuple[dict[str, Any], Path]] = []
-    try:
-        for entry in entries:
-            target = (state_dir / entry["rel"]) if entry.get("scope") == "state" else (data_dir / entry["rel"])
-            assert_no_reparse(target)
-            if entry["existed"]:
-                atomic_write_bytes(target, (bdir / entry["backup_file"]).read_bytes())
-            else:
-                if target.exists():
-                    target.unlink()
-            restored.append((entry, target))
+    for entry in entries:
+        target = (state_dir / entry["rel"]) if entry.get("scope") == "state" else (data_dir / entry["rel"])
+        assert_no_reparse(target)
+        if entry["existed"]:
+            atomic_write_bytes(target, (bdir / entry["backup_file"]).read_bytes())
+        else:
+            if target.exists():
+                target.unlink()
+        restored.append((entry, target))
 
-        # Verify restored files match pre_sha256
-        for entry, target in restored:
-            if entry["existed"]:
-                if not target.is_file() or sha256_file(target) != entry["pre_sha256"]:
-                    raise ManagerError(f"撤销复核失败：{entry['rel']}")
-            else:
-                if target.exists():
-                    raise ManagerError(f"撤销复核失败（文件未移除）：{entry['rel']}")
-    except Exception:
-        raise
+    for entry, target in restored:
+        if entry["existed"]:
+            if not target.is_file() or sha256_file(target) != entry["pre_sha256"]:
+                raise ManagerError(f"撤销复核失败：{entry['rel']}")
+        else:
+            if target.exists():
+                raise ManagerError(f"撤销复核失败（文件未移除）：{entry['rel']}")
 
     meta["status"] = "undone"
     meta["undoneAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2404,23 +2849,33 @@ def do_undo(app: Path, state_dir: Path, test_ignore_running: bool = False) -> di
         "packageVersion": "",
         "status": "已撤销",
         "slot": "",
+        "installedCount": 0,
         "voice": False,
         "canInstall": False,
         "canRepair": False,
         "canUninstall": False,
         "canUndo": False,
+        "outfits": [],
         "items": [],
         "logs": [f"已从备份 {bdir} 恢复 {len(entries)} 项文件状态。"],
     }
 
 
+def action_report(ctx: dict[str, Any], status: str, message: str, logs: list[str]) -> dict[str, Any]:
+    result = format_check_report(ctx)
+    if not result["ok"] or ctx["fatalBlock"]:
+        result["ok"] = False
+        result["message"] = message + " 写后复查需要处理。" + result["message"]
+    else:
+        result.update(status=status, message=message)
+    result["logs"] = logs + result["logs"]
+    return result
+
+
 def format_check_report(ctx: dict[str, Any]) -> dict[str, Any]:
-    slot_text = ""
-    if ctx["slot"] is not None:
-        slot_text = f"第 {ctx['slot'] + 1} 格 · {7900 + ctx['slot']}"
-    elif ctx["freeSlot"] is not None:
-        slot_text = f"可用第 {ctx['freeSlot'] + 1} 格 · {7900 + ctx['freeSlot']}"
+    outfits_state = ctx.get("outfitsState") or []
     voice_ok = bool(ctx["voiceInfo"] and ctx["voiceInfo"]["state"] == "ok")
+    installed_count = sum(1 for st in outfits_state if st["installed"])
     return {
         "ok": bool(ctx["ok"]),
         "message": ctx["message"],
@@ -2429,12 +2884,19 @@ def format_check_report(ctx: dict[str, Any]) -> dict[str, Any]:
         "installedVersion": ctx["installedVersion"],
         "packageVersion": ctx["packageVersion"],
         "status": ctx["status"],
-        "slot": slot_text,
+        "slot": _slot_summary_text(outfits_state),
+        "availableSlots": ctx.get("availableSlots", []),
+        "blocked": bool(ctx["running"] or ctx.get("clothesConflict",ctx["hasConflict"]) or ctx["fatalBlock"] or any(r.get("isDowngrade") for r in outfits_state)),
+        "canStage": bool(ctx.get("gameDir") and ctx["runtimeMode"]=="full"),
+        "voiceState": (ctx.get("voiceInfo") or {}).get("state","unknown"),
+        "running": ctx["running"],
+        "installedCount": installed_count,
         "voice": voice_ok,
         "canInstall": bool(ctx["canInstall"]),
         "canRepair": bool(ctx["canRepair"]),
         "canUninstall": bool(ctx["canUninstall"]),
         "canUndo": bool(ctx["canUndo"]),
+        "outfits": _serialize_outfits_summary(outfits_state),
         "items": ctx["items"],
         "logs": ctx["logs"],
     }
@@ -2450,25 +2912,32 @@ def error_report(message: str, app_str: str = "", logs: list[str] | None = None)
         "packageVersion": "",
         "status": "需要处理",
         "slot": "",
+        "installedCount": 0,
         "voice": False,
         "canInstall": False,
         "canRepair": False,
         "canUninstall": False,
         "canUndo": False,
+        "outfits": [],
         "items": [{"name": "检测中断", "state": "错误", "detail": message}],
         "logs": logs or [],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
+    global SHOW_PROGRESS
     ap = argparse.ArgumentParser(description=f"{PRODUCT} 安装管理器后端")
-    ap.add_argument("action", choices=["check", "install", "repair", "uninstall", "undo"])
+    ap.add_argument("action", choices=["scan", "check", "install", "repair", "uninstall", "undo"])
     ap.add_argument("--app", required=True)
     ap.add_argument("--voice", default="1", choices=["0", "1"])
+    ap.add_argument("--outfits", default="all", help="all / none / comma-separated outfit IDs")
     ap.add_argument("--pack", default="")
     ap.add_argument("--state-dir", default="")
     ap.add_argument("--test-ignore-running", action="store_true")
+    ap.add_argument("--progress",action="store_true")
     args = ap.parse_args(argv)
+    SHOW_PROGRESS = args.progress
+    progress("正在读取衣柜和验证签名" if args.action=="scan" else "正在校验离线包与游戏文件", 2)
 
     try:
         app = resolve_app_dir(args.app)
@@ -2490,9 +2959,11 @@ def main(argv: list[str] | None = None) -> int:
             pack_path=pack_path,
             with_voice=with_voice,
             state_dir=state_dir,
+            selected_outfits_arg=args.outfits,
             test_ignore_running=args.test_ignore_running,
+            full=args.action != "scan",
         )
-        if args.action == "check":
+        if args.action in ("scan","check"):
             rep = format_check_report(ctx)
         elif args.action in ("install", "repair"):
             rep = do_install_or_repair(ctx, args.action)
@@ -2503,7 +2974,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print(json.dumps(rep, ensure_ascii=False))
         return 0 if rep["ok"] else 1
-    except ManagerError as exc:
+    except (ManagerError,ValueError,zipfile.BadZipFile) as exc:
         rep = error_report(str(exc), args.app)
         print(json.dumps(rep, ensure_ascii=False))
         return 1

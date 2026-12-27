@@ -13,10 +13,18 @@ class Import {
     var file=args[1];var game=args[2];int slot=int.Parse(args[3]);
     var inspect=JsonSerializer.SerializeToElement(svc.UserInspect(file,game));
     var f=inspect.GetProperty("sets").EnumerateArray().Single();
-    if(f.GetProperty("status").GetString()!="ok" || !f.GetProperty("face").GetBoolean() || f.GetProperty("hero").GetInt32()!=-1 || f.GetProperty("model").GetInt32()!=7163 || new[]{"badMaterials","faceProblems","noteProblems","programs"}.Any(x=>inspect.GetProperty(x).GetArrayLength()>0))
-     throw new Exception("皮肤没有通过基米的正常导入检查。");
+    var model=f.GetProperty("model").GetInt32();
     var name=f.GetProperty("name").GetString();
-    if(name!="CC皮肤")throw new Exception("皮肤名称不同");
+    var allowed=
+     (model==7163 && name=="CC皮肤") ||
+     (model==7164 && name=="CC皮肤·居家服") ||
+     (model==7165 && name=="CC皮肤·机师服") ||
+     (model==7166 && name=="CC皮肤·校服") ||
+     (model==7167 && name=="CC皮肤·旅人装") ||
+     (model==7168 && name=="CC皮肤·晚宴礼服") ||
+     (model==7169 && name=="CC皮肤·觉醒魔女");
+    if(f.GetProperty("status").GetString()!="ok" || !f.GetProperty("face").GetBoolean() || f.GetProperty("hero").GetInt32()!=-1 || !allowed || new[]{"badMaterials","faceProblems","noteProblems","programs"}.Any(x=>inspect.GetProperty(x).GetArrayLength()>0))
+     throw new Exception("皮肤没有通过基米的正常导入检查。");
     svc.UserImport(file,new[]{new ValueTuple<string,string>(f.GetProperty("key").GetString(),name)},game);
     var list=JsonSerializer.SerializeToElement(svc.UserList());
     var entry=list.GetProperty("skins").EnumerateArray().Single(x=>x.GetProperty("slot").GetInt32()==slot);

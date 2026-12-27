@@ -50,3 +50,8 @@ __pycache__/
 .idea/
 .ruff_cache/
 .pytest_cache/
+/workshop/models/
+/workshop/baselines/
+*.ccmesh
+*.layout
+*.key

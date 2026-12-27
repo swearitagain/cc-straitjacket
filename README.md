@@ -1,50 +1,43 @@
-# CC皮肤 · 制作与安装管理工具
+# CC皮肤 2.0.0
 
-《艾尔登法环 黑夜君临》基米整合包（`2.8.2 beta8` / `beta9`，支持 30 槽）的 **CC皮肤** 开源工具链与安装管理器源码。
+《Code Geass 反叛的鲁鲁修》C.C. 自制皮肤。适配《艾尔登法环 黑夜君临》基米整合包 2.8.2 beta8 / beta9 的 30 格自制衣柜。
 
-> **合规声明**：本公开仓库及 Release **只包含原创代码和纯程序框架**，不含任何第三方角色模型、贴图、配音素材、游戏文件或签名私钥。
+**[下载六套可选皮肤与安装管理器（夸克，199.2 MiB）](https://pan.quark.cn/s/2c0a15a85250)**　·　[独立管理器与校验文件](https://github.com/swearitagain/cc-straitjacket/releases/tag/v2.0.0)
 
-## 主要功能
+完整 ZIP 已含管理器。只在手里已有 2.0 离线包时，才需要单独下载 GitHub 上的工具。
 
-- **一键图形安装器（`manager/`）**：自动识别基米目录与 30 个自制槽位，支持一键安装、原地升级、文件损坏修复、安全卸载、一键撤销备份，以及基米更新后一键恢复丢失的姿态登记（含启动守卫脚本）。
-- **完整制作工具链**：涵盖模型封包、红宝石光晕独立开关、16 组动态表情（`expression/`）、独立远景压缩（`lod/`）、`NRVOICE1` 语音工具（`voice/`）与头像渲染（`portrait/`）。
+## 从工坊 1.1.1 升级
 
-## 玩家怎么用（使用打包好的管理器）
+1. 退出游戏和基米启动器，检查系统托盘里的启动器也已退出。
+2. 将 2.0.0 ZIP **完整解压到新目录**，运行 `CC皮肤管理器.exe`。管理器没找到基米时，将基米目录拖入窗口。
+3. 想装齐六套，保留全选。只更新原来的白衣，点「仅待更新」。白衣保留原槽位，新增的每套各用一个空位，十位英雄共用。首次安装也可以自由勾选。
+4. 核对卡片上的预计槽位，点右下角按钮。安装完成后，进游戏按 **F5 → 换装 → 自制**。
 
-1. **彻底退出游戏和基米启动器**（含右下角托盘）。
-2. 完整解压 `CC皮肤` 文件夹，双击打开 **`CC皮肤管理器.exe`**。
-3. 选好基米整合包目录，点 **「一键安装」**；进游戏按 `F5` →「自制」即可穿戴。
-4. 以后基米更新后如动作异常，退出启动器打开管理器点 **「修复」** 即可 1 秒恢复。
+衣装版保留已有语音和声音设置。升级无需卸载 1.1.1，也不用手改姿态文件。取消勾选会保留已装衣装。
 
-## 开发者目录结构
+## 六套外观
 
-| 目录 | 用途 |
-| --- | --- |
-| `src/`、`tools/`、`checks/` | 模型构建、物理、红宝石光晕开关、FLVER/HKX 封包与测试 |
-| [manager/](manager/README.md) | 图形安装管理器（C# WinForms + Python 后端 + 隔离导入） |
-| [expression/](expression/README.md) | 16 组动态表情生成、闭眼修正与预览 |
-| [lod/](lod/README.md) | 独立 `_l` 远景件压缩生成 |
-| [voice/](voice/README.md) | `NRVOICE1` 语音包编解码与校验 |
-| [portrait/](portrait/README.md) | 离线头像渲染与预览页组装 |
+| 衣柜名称 | 可以单独隐藏的配件 |
+|---|---|
+| CC皮肤（白色拘束服） | 红宝石光晕 |
+| CC皮肤·机师服 | 机师背饰 |
+| CC皮肤·校服 | 校服发结 |
+| CC皮肤·旅人装 | 旅人头巾 |
+| CC皮肤·晚宴礼服 | 星簪与耳饰 |
+| CC皮肤·觉醒魔女 | 魔女头纱、魔环飘带，分别控制 |
 
-## 本地构建速查
+**调整 → 单件替换** 可以隐藏上表中的配件。摘头纱时选「魔女头纱」，保留「荆冠与发型」的「本套原样」。在安全处原地待机约 20 秒，有机会触发披萨彩蛋。
 
-环境要求：Windows、Python 3.11+、Blender 4.2 LTS、.NET Framework 4.8（需自备本地合法素材及兼容的 `SoulsFormats.dll` 到 `.local/bin/`）。
+勾选时即时计算槽位。写入前会完整校验离线包并自动备份。「管理」菜单可修复安装与姿态登记、卸载所选衣装或撤销上次变更。若眨眼与动态表情同时停止，请完整退出后重新启动游戏。
 
-```powershell
-# 构建模型与光晕开关
-python -m pip install -r requirements.txt
-.\tools\build.ps1
-blender --background --factory-startup --python-exit-code 1 --python src/build_cc_straitjacket_master.py
-python src/rebuild.py --package
-python src/glow.py
-python src/glow_switch.py
+## 开发
 
-# 编译并测试安装管理器
-.\manager\src\compile.ps1
-.\manager\ui\build.ps1 -Output .\manager\dist\CC皮肤
-python -B -X utf8 .\manager\src\pack.py
-python -B -X utf8 .\manager\tests\test_manager.py
-```
+| 目录 | 内容 |
+|---|---|
+| [manager](manager/README.md) | WPF 界面、检测与安装后端、隔离导入、签名离线包、回归测试 |
+| [workshop](workshop/README.md) | 六套模块化装配、共用骨骼顺序、配件拆分、远近景回读以及发布构建 |
+| `src`、`tools`、`checks` | 白衣模型与红宝石光晕的基础工具 |
+| [expression](expression/README.md)、[lod](lod/README.md) | 面部表情和远景制作 |
+| [voice](voice/README.md)、[portrait](portrait/README.md) | 声音工具与衣装头像生成 |
 
-详细模块说明见各子目录 `README.md`。请妥善保管本地 `.local/pack-signing.xml` 签名私钥，切勿上传公开仓库。
+源代码可独立编译管理器界面并运行单元测试。构建完整衣装需要本地模型工程和对应的制作环境。

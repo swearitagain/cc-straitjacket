@@ -1,34 +1,25 @@
-"""Build and RSA-3072 sign offline .ccpack packages for CC皮肤.
-
-Private key (.local/pack-signing.xml) never leaves the build machine.
-Signatures are verified immediately with dist/CC皮肤/Bridge.exe.
-"""
+"""Sign verified six-outfit packages. No game binaries are distributed."""
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import json
 import re
 import struct
 import subprocess
-import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "assets"
-DIST = ROOT / "dist" / "CC皮肤"
 LOCAL_KEY = ROOT / ".local" / "pack-signing.xml"
-VERSIONS_FILE = ROOT / "src" / "versions.json"
-TABLES_DIR = ROOT / "lab" / "tables"
-
+VERSIONS_FILE = Path(__file__).with_name("versions.json")
 PRODUCT = "CC皮肤"
 PACK_ID = "cc-skin"
-SCHEMA = "CCSkin.Pack.v1"
+SCHEMA = "CCSkin.Pack.v4"
 VOICE_ID = 27163
 VOICE_LEGACY_LABELS = ["CC拘束服", "C.C.·日语"]
 LEGACY_VOICE_SHA256S = [
@@ -64,7 +55,7 @@ def sign_rsa_sha256(data: bytes, xml_key_path: Path) -> bytes:
     return sig_int.to_bytes(k, "big")
 
 
-def parse_and_validate_nrvoice(raw: bytes) -> dict:
+def parse_and_validate_nrvoice(raw: bytes) -> dict[str, Any]:
     if len(raw) < 256:
         raise ValueError("nrvoice file too short")
     magic, vid, kind, icon_id, count, total_size, gain, data_offset, label_len = struct.unpack_from("<8sIIIIIfII", raw)
@@ -113,9 +104,10 @@ def validate_png(raw: bytes, expected_size: tuple[int, int] | None = None) -> No
         raise ValueError(f"PNG size {w}x{h} != expected {expected_size[0]}x{expected_size[1]}")
 
 
-def load_slot_table(tables_dir: Path) -> tuple[dict, dict]:
-    slots: dict[str, dict] = {}
+def load_slot_table(tables_dir: Path, expected_name: str) -> tuple[dict[str, Any], dict[str, Any], float]:
+    slots: dict[str, dict[str, Any]] = {}
     sample_row = None
+    lod_mib = 0.0
     for s in range(30):
         p8 = tables_dir / f"8-{s}.json"
         p9 = tables_dir / f"9-{s}.json"
@@ -124,27 +116,128 @@ def load_slot_table(tables_dir: Path) -> tuple[dict, dict]:
         d8 = json.loads(p8.read_bytes())
         d9 = json.loads(p9.read_bytes())
         if d8 != d9:
-            raise ValueError(f"beta8 and beta9 slot {s} tables differ")
+            raise ValueError(f"beta8 and beta9 slot {s} tables differ in {tables_dir}")
         row = d8["row"]
-        if row["slot"] != s or row["model"] != 7900 + s or row["name"] != PRODUCT:
-            raise ValueError(f"unexpected slot {s} metadata")
+        if row["slot"] != s or row["model"] != 7900 + s or row["name"] != expected_name:
+            raise ValueError(f"unexpected slot {s} metadata in {tables_dir}: {row.get('name')!r} != {expected_name!r}")
         if sample_row is None:
             sample_row = row
         else:
             for k in ("source", "hero", "print", "parts", "materials", "partInfo", "glow"):
                 if row.get(k) != sample_row.get(k):
-                    raise ValueError(f"inconsistent {k} on slot {s}")
+                    raise ValueError(f"inconsistent {k} on slot {s} in {tables_dir}")
         files_map = {}
+        lod_bytes = 0
         for f in row["files"]:
             files_map[f["name"]] = {"length": f["length"], "sha256": f["sha256"]}
-        if len(files_map) != 8:
-            raise ValueError(f"expected 8 part files on slot {s}, got {len(files_map)}")
+            if "_l." in f["name"]:
+                lod_bytes += int(f["length"])
+        if row["parts"] not in (["hd","bd","am"],["hd","bd","am","lg"]) or len(files_map) != 2 * len(row["parts"]):
+            raise ValueError(f"expected all near and far part files on slot {s}, got {len(files_map)}")
+        if s == 0:
+            lod_mib = round(lod_bytes / (1024 * 1024), 1)
         slots[str(s)] = {
             "model": 7900 + s,
             "faceSha256": d8["face"],
             "files": files_map,
         }
-    return slots, sample_row
+    return slots, sample_row, lod_mib
+
+
+def _prepare_outfit_entry(spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, bytes]]:
+    oid = str(spec["id"])
+    label = str(spec["label"])
+    expected_name = str(spec["name"])
+    legacy_names = list(spec.get("legacyNames", []))
+    pose_filename = str(spec["poseFile"])
+    skin_zip = Path(spec["skinZip"])
+    pose_json = Path(spec["poseJson"])
+    portrait_file = Path(spec["portrait"])
+    tables_dir = Path(spec["tablesDir"])
+
+    slots, sample_row, lod_mib = load_slot_table(tables_dir, expected_name)
+
+    skin_bytes = skin_zip.read_bytes()
+    with zipfile.ZipFile(skin_zip) as z:
+        skin_meta = json.loads(z.read("skin.json").decode("utf-8-sig"))
+        if skin_meta.get("name") != expected_name:
+            raise ValueError(f"{oid}: skin.json name must be {expected_name!r}, got {skin_meta.get('name')!r}")
+        if "face.glb" not in z.namelist():
+            raise ValueError(f"{oid}: skin zip missing face.glb")
+        glb_raw = z.read("face.glb")
+        glb_jlen = struct.unpack_from("<I", glb_raw, 12)[0]
+        glb_doc = json.loads(glb_raw[20 : 20 + glb_jlen].decode("utf-8"))
+        target_names = glb_doc["meshes"][0]["extras"]["targetNames"]
+        if not all(m["extras"]["targetNames"] == target_names for m in glb_doc["meshes"]):
+            raise ValueError(f"{oid}: face.glb meshes have mismatched targetNames")
+        expr_count = len(target_names)
+
+    pose_bytes = pose_json.read_bytes()
+    pose_obj = json.loads(pose_bytes.decode("utf-8-sig"))
+    if pose_obj.get("schema") != "EldenNR.PoseRetarget.Profile.v1":
+        raise ValueError(f"{oid}: invalid pose.json schema")
+    if pose_obj.get("skinIds"):
+        raise ValueError(f"{oid}: pose template must have empty skinIds")
+    if (pose_obj.get("facial") or {}).get("enabled") is not True:
+        raise ValueError(f"{oid}: pose template missing facial.enabled=true")
+
+    portrait_bytes = portrait_file.read_bytes()
+    validate_png(portrait_bytes, (256, 256))
+
+    sm = pose_obj.get("secondaryMotion") or {}
+    phys_nodes = {n.get("bone") for c in sm.get("chains", []) for n in c.get("nodes", [])}
+
+    prefix = f"payload/{oid}/"
+    pose_rel = f"{prefix}pose.json"
+    portrait_rel = f"{prefix}portrait.png"
+
+    payloads = {
+        pose_rel: pose_bytes,
+        portrait_rel: portrait_bytes,
+    }
+
+    entry = {
+        "id": oid,
+        "label": label,
+        "hasGlowSwitch": bool(spec.get("hasGlowSwitch", False)),
+        "amFeature": str(spec.get("amFeature") or ("红宝石光晕开关" if spec.get("hasGlowSwitch") else "")),
+        "skin": {
+            "name": expected_name,
+            "legacyNames": legacy_names,
+            "sourceModel": sample_row["source"],
+            "hero": sample_row["hero"],
+            "print": sample_row["print"],
+            "parts": sample_row["parts"],
+            "glow": bool(sample_row.get("glow", False)),
+            "partInfo": sample_row.get("partInfo") or {},
+            "materials": sample_row.get("materials") or [],
+            "hasFace": True,
+            "expressionCount": expr_count,
+            "lodSizeMiB": lod_mib,
+            "zipFile": "payload/library.bin",
+            "encoding": "cc-stream-v1",
+            "zipSha256": sha256_bytes(skin_bytes),
+            "zipSize": len(skin_bytes),
+            "slots": slots,
+        },
+        "pose": {
+            "file": pose_filename,
+            "internalName": pose_obj["name"],
+            "templateFile": pose_rel,
+            "templateSha256": sha256_bytes(pose_bytes),
+            "targetBoneCount": len(pose_obj.get("target", [])),
+            "physBoneCount": len(phys_nodes),
+            "targetBoneNamesSha256": sha256_bytes(
+                "\n".join(b["name"] for b in pose_obj.get("target", [])).encode("utf-8")
+            ),
+        },
+        "portrait": {
+            "file": portrait_rel,
+            "sha256": sha256_bytes(portrait_bytes),
+            "size": len(portrait_bytes),
+        },
+    }
+    return entry, payloads
 
 
 def build_pack(
@@ -152,16 +245,15 @@ def build_pack(
     version: str,
     variant: str,
     notes: str,
-    skin_zip: Path,
-    pose_json: Path,
-    voice_file: Path,
-    voice_icon: Path,
-    portrait_file: Path,
-    tables_dir: Path,
+    voice_file: Path | None,
+    voice_icon: Path | None,
     versions_file: Path,
     key_file: Path,
     bridge_exe: Path,
-) -> dict:
+    outfit_specs: list[dict[str, Any]],
+    library_dir: Path,
+    pose_index: dict,
+) -> dict[str, Any]:
     if not SEMVER_RE.fullmatch(version):
         raise ValueError(f"version must be X.Y.Z, got {version!r}")
     if not key_file.is_file():
@@ -169,40 +261,64 @@ def build_pack(
     if not bridge_exe.is_file():
         raise FileNotFoundError(f"Missing Bridge.exe for signature self-check: {bridge_exe}")
 
+    if not outfit_specs:
+        raise ValueError("outfit_specs must not be empty")
+
     versions = json.loads(versions_file.read_bytes())
-    slots, sample_row = load_slot_table(tables_dir)
+    if voice_file is None and voice_icon is None:
+        payloads = {}
+        voice_section = {"included":False,"id":VOICE_ID}
+    elif voice_file is not None and voice_icon is not None:
+        voice_bytes = voice_file.read_bytes()
+        voice_info = parse_and_validate_nrvoice(voice_bytes)
+        icon_bytes = voice_icon.read_bytes()
+        validate_png(icon_bytes, (256, 256))
 
-    skin_bytes = skin_zip.read_bytes()
-    with zipfile.ZipFile(skin_zip) as z:
-        skin_meta = json.loads(z.read("skin.json").decode("utf-8-sig"))
-        if skin_meta.get("name") != PRODUCT:
-            raise ValueError(f"skin.json name must be {PRODUCT!r}, got {skin_meta.get('name')!r}")
-        if "face.glb" not in z.namelist():
-            raise ValueError("skin zip missing face.glb")
+        payloads: dict[str, bytes] = {
+            f"payload/{voice_file.name}": voice_bytes,
+            f"payload/{voice_icon.name}": icon_bytes,
+        }
+        voice_section = {
+            **voice_info,
+            "nrvoiceName": voice_file.name,
+            "nrvoiceFile": f"payload/{voice_file.name}",
+            "nrvoiceSha256": sha256_bytes(voice_bytes),
+            "nrvoiceSize": len(voice_bytes),
+            "iconName": voice_icon.name,
+            "iconFile": f"payload/{voice_icon.name}",
+            "iconSha256": sha256_bytes(icon_bytes),
+            "iconSize": len(icon_bytes),
+        }
 
-    pose_bytes = pose_json.read_bytes()
-    pose_obj = json.loads(pose_bytes.decode("utf-8-sig"))
-    if pose_obj.get("schema") != "EldenNR.PoseRetarget.Profile.v1":
-        raise ValueError("invalid pose.json schema")
-    if pose_obj.get("skinIds"):
-        raise ValueError("pose template must have empty skinIds")
+    else:
+        raise ValueError("Voice and icon must be provided together")
 
-    voice_bytes = voice_file.read_bytes()
-    voice_info = parse_and_validate_nrvoice(voice_bytes)
+    outfit_entries: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_models: set[int] = set()
+    seen_names: set[str] = set()
+    seen_poses: set[str] = set()
 
-    icon_bytes = voice_icon.read_bytes()
-    validate_png(icon_bytes, (256, 256))
+    for spec in outfit_specs:
+        entry, opay = _prepare_outfit_entry(spec)
+        oid = entry["id"]
+        src_m = int(entry["skin"]["sourceModel"])
+        sname = entry["skin"]["name"].casefold()
+        pfile = entry["pose"]["file"].casefold()
+        if oid in seen_ids or src_m in seen_models or sname in seen_names or pfile in seen_poses:
+            raise ValueError(f"Duplicate outfit identity in pack: {oid}/{src_m}/{sname}/{pfile}")
+        seen_ids.add(oid)
+        seen_models.add(src_m)
+        seen_names.add(sname)
+        seen_poses.add(pfile)
+        outfit_entries.append(entry)
+        payloads.update(opay)
 
-    portrait_bytes = portrait_file.read_bytes()
-    validate_png(portrait_bytes, (256, 256))
-
-    payloads = {
-        "payload/skin.zip": skin_bytes,
-        "payload/pose.json": pose_bytes,
-        f"payload/{voice_file.name}": voice_bytes,
-        f"payload/{voice_icon.name}": icon_bytes,
-        "payload/portrait.png": portrait_bytes,
-    }
+    for name in ("library.json","library.bin"):
+        payloads["payload/"+name]=(library_dir/name).read_bytes()
+    plans=json.loads(payloads["payload/library.json"])["plans"]
+    if set(plans)!=seen_ids or any(plans[row["id"]]["sha"]!=row["skin"]["zipSha256"] for row in outfit_entries):
+        raise ValueError("The library must be rebuilt from the staged outfit sources")
     files_index = {
         rel: {"size": len(raw), "sha256": sha256_bytes(raw)}
         for rel, raw in sorted(payloads.items())
@@ -225,15 +341,11 @@ def build_pack(
         },
     }
     runtime_map = {
-        rel_id: {
-            k: v
-            for k, v in dlls.items()
-            if k.startswith("Data/")
-        }
+        rel_id: {k: v for k, v in dlls.items() if k.startswith("Data/")}
         for rel_id, dlls in versions.items()
     }
 
-    manifest = {
+    manifest: dict[str, Any] = {
         "schema": SCHEMA,
         "product": PRODUCT,
         "id": PACK_ID,
@@ -241,59 +353,18 @@ def build_pack(
         "variant": variant,
         "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "notes": notes,
+        "poseIndex": pose_index,
         "supportedVersions": versions,
         "supportedLaunchers": launcher_map,
         "supportedRuntimes": runtime_map,
-        "skin": {
-            "name": PRODUCT,
-            "legacyNames": ["CC拘束服", "CC_Straitjacket"],
-            "sourceModel": sample_row["source"],
-            "hero": sample_row["hero"],
-            "print": sample_row["print"],
-            "parts": sample_row["parts"],
-            "glow": sample_row["glow"],
-            "partInfo": sample_row.get("partInfo", {}),
-            "materials": sample_row.get("materials", []),
-            "hasFace": True,
-            "expressionCount": 16,
-            "zipFile": "payload/skin.zip",
-            "zipSha256": sha256_bytes(skin_bytes),
-            "zipSize": len(skin_bytes),
-            "slots": slots,
-        },
-        "pose": {
-            "file": "CC_Straitjacket.json",
-            "internalName": pose_obj["name"],
-            "templateFile": "payload/pose.json",
-            "templateSha256": sha256_bytes(pose_bytes),
-            "targetBoneCount": len(pose_obj.get("target", [])),
-            "targetBoneNamesSha256": sha256_bytes(
-                "\n".join(b["name"] for b in pose_obj.get("target", [])).encode("utf-8")
-            ),
-        },
-        "voice": {
-            **voice_info,
-            "nrvoiceName": voice_file.name,
-            "nrvoiceFile": f"payload/{voice_file.name}",
-            "nrvoiceSha256": sha256_bytes(voice_bytes),
-            "nrvoiceSize": len(voice_bytes),
-            "iconName": voice_icon.name,
-            "iconFile": f"payload/{voice_icon.name}",
-            "iconSha256": sha256_bytes(icon_bytes),
-            "iconSize": len(icon_bytes),
-        },
-        "portrait": {
-            "file": "payload/portrait.png",
-            "sha256": sha256_bytes(portrait_bytes),
-            "size": len(portrait_bytes),
-        },
+        "voice": voice_section,
         "files": files_index,
     }
-
+    manifest["outfits"] = outfit_entries
+    manifest["portrait"] = outfit_entries[0]["portrait"]
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     sig_bytes = sign_rsa_sha256(manifest_bytes, key_file)
 
-    # Immediately verify with Bridge.exe (the exact verifier shipped to users)
     with tempfile.TemporaryDirectory(prefix="cc-pack-verify-") as td:
         mp = Path(td) / "manifest.json"
         sp = Path(td) / "manifest.sig"
@@ -317,7 +388,6 @@ def build_pack(
         zi_sig = zipfile.ZipInfo("manifest.sig", fixed_dt)
         z.writestr(zi_sig, sig_bytes, compress_type=zipfile.ZIP_STORED)
         for rel, raw in sorted(payloads.items()):
-            # skin.zip and png are already compressed; store for instant read/hash.
             comp = zipfile.ZIP_DEFLATED if rel.endswith(".json") else zipfile.ZIP_STORED
             zi_p = zipfile.ZipInfo(rel, fixed_dt)
             z.writestr(zi_p, raw, compress_type=comp)
@@ -325,50 +395,10 @@ def build_pack(
     pack_sha = sha256_bytes(out_path.read_bytes())
     return {
         "out": str(out_path),
+        "schema": SCHEMA,
         "version": version,
+        "outfits": [o["id"] for o in outfit_entries],
         "size": out_path.stat().st_size,
         "sha256": pack_sha,
         "manifestSha256": sha256_bytes(manifest_bytes),
     }
-
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Build signed .ccpack package")
-    ap.add_argument("--version", default="1.1.1")
-    ap.add_argument("--variant", default="glow-switch")
-    ap.add_argument(
-        "--notes",
-        default="CC皮肤 v1.1.1 紧急修复：修复安装过皮肤后重新解压整合包到同一目录时，check 阶段因 voice_info 提前引用导致检测失败无法重新安装的 Bug。",
-    )
-    ap.add_argument("--out", type=Path, default=DIST / f"{PRODUCT}.ccpack")
-    ap.add_argument("--skin-zip", type=Path, default=ASSETS / "glow-switch.zip")
-    ap.add_argument("--pose-json", type=Path, default=ASSETS / "pose.json")
-    ap.add_argument("--voice-file", type=Path, default=ASSETS / "27163-1.0.0-full.nrvoice")
-    ap.add_argument("--voice-icon", type=Path, default=ASSETS / "27163.png")
-    ap.add_argument("--portrait", type=Path, default=ASSETS / "portrait.png")
-    ap.add_argument("--tables-dir", type=Path, default=TABLES_DIR)
-    ap.add_argument("--versions-file", type=Path, default=VERSIONS_FILE)
-    ap.add_argument("--key-file", type=Path, default=LOCAL_KEY)
-    ap.add_argument("--bridge-exe", type=Path, default=DIST / "Bridge.exe")
-    a = ap.parse_args(argv)
-    info = build_pack(
-        out_path=a.out,
-        version=a.version,
-        variant=a.variant,
-        notes=a.notes,
-        skin_zip=a.skin_zip,
-        pose_json=a.pose_json,
-        voice_file=a.voice_file,
-        voice_icon=a.voice_icon,
-        portrait_file=a.portrait,
-        tables_dir=a.tables_dir,
-        versions_file=a.versions_file,
-        key_file=a.key_file,
-        bridge_exe=a.bridge_exe,
-    )
-    print(json.dumps(info, ensure_ascii=False, indent=2))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
