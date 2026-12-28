@@ -2,7 +2,7 @@
 
 《Code Geass 反叛的鲁鲁修》C.C. 自制皮肤。适配《艾尔登法环 黑夜君临》基米整合包 2.8.2 beta8 / beta9 的 30 格自制衣柜。
 
-**[下载六套可选皮肤与安装管理器（夸克，199.2 MiB）](https://pan.quark.cn/s/2c0a15a85250)**　·　[独立管理器与校验文件](https://github.com/swearitagain/cc-straitjacket/releases/tag/v2.0.0)
+**[下载六套可选皮肤与安装管理器（夸克，199.2 MiB）](https://pan.quark.cn/s/62e69968bbb6)**　·　[独立管理器与校验文件](https://github.com/swearitagain/cc-straitjacket/releases/tag/v2.0.0)
 
 完整 ZIP 已含管理器。只在手里已有 2.0 离线包时，才需要单独下载 GitHub 上的工具。
 
