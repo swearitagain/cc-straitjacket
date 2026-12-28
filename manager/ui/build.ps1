@@ -12,14 +12,20 @@ $opts = @('/nologo','/target:winexe','/platform:x64','/codepage:65001','/optimiz
 if (-not $ToolOnly) {
     $ico = Join-Path $PSScriptRoot 'avatar.ico'
     if (Test-Path -LiteralPath $ico -PathType Leaf) { $opts += "/win32icon:$ico" }
-    foreach ($name in 'straitjacket','pilot','ashford','traveler','chess_gown','gothic_witch') {
-        $file = Join-Path $PSScriptRoot "looks\$name.png"
-        if (Test-Path -LiteralPath $file -PathType Leaf) { $opts += "/resource:$file,$name.png" }
-    }
 }
 $files = @('Core.cs','Manager.cs','Choices.cs','Emblems.cs')
 if ($Proof) { $opts += '/define:PROOF'; $files += 'Proof.cs' }
 foreach ($name in $files) { $opts += (Join-Path $PSScriptRoot $name) }
 & $compiler @opts
 if ($LASTEXITCODE -ne 0) { throw 'Manager build failed' }
+if (-not $ToolOnly) {
+    $looksOut = Join-Path $Output 'looks'
+    foreach ($name in 'straitjacket','pilot','ashford','traveler','chess_gown','gothic_witch') {
+        $file = Join-Path $PSScriptRoot "looks\$name.png"
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $null = New-Item -Type Directory -Path $looksOut -Force
+            Copy-Item -LiteralPath $file -Destination (Join-Path $looksOut "$name.png") -Force
+        }
+    }
+}
 Write-Output $target

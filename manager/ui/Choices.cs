@@ -29,12 +29,24 @@ internal sealed partial class Manager {
     static ImageSource LoadArt(string name) {
         ImageSource picture;
         if(artwork.TryGetValue(name, out picture)) return picture;
-        using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(name+".png")) {
-            if(stream==null) picture=Insignia(Array.IndexOf(ids,name));
-            else {
-                var b=new BitmapImage();
-                b.BeginInit();b.CacheOption=BitmapCacheOption.OnLoad;b.StreamSource=stream;b.EndInit();
-                b.Freeze();picture=b;
+        string external = Path.Combine(Core.Root, "looks", name + ".png");
+        if(File.Exists(external)) {
+            try {
+                using(var stream = File.OpenRead(external)) {
+                    var b = new BitmapImage();
+                    b.BeginInit();b.CacheOption=BitmapCacheOption.OnLoad;b.StreamSource=stream;b.EndInit();
+                    b.Freeze();picture=b;
+                }
+            } catch(Exception) { picture = null; }
+        }
+        if(picture == null) {
+            using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream(name+".png")) {
+                if(stream==null) picture=Insignia(Array.IndexOf(ids,name));
+                else {
+                    var b=new BitmapImage();
+                    b.BeginInit();b.CacheOption=BitmapCacheOption.OnLoad;b.StreamSource=stream;b.EndInit();
+                    b.Freeze();picture=b;
+                }
             }
         }
         artwork.Add(name,picture);
