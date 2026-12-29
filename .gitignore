@@ -47,6 +47,7 @@ __pycache__/
 !manager/src/versions.json
 !manager/src/extra-launchers.json
 !manager/contents-v2.1.0.json
+!manager/contents-v2.1.1.json
 .env*
 .vscode/
 .idea/

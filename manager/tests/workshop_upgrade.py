@@ -15,8 +15,8 @@ import zipfile
 
 BASELINE = "1.1.1"
 PUBLISHED_HASH = "50a374f63530b860c57df985f10576abf762d151029b7022c20c2634279ef9e0"
-VERSION = "2.1.0"
-WARDROBE_SHA256 = "a01705c124fc8edafcae221641293160b20e894405f4a0fe529100fc514f846b"
+VERSION = "2.1.1"
+WARDROBE_SHA256 = "8275bff646155d52dd36f4059a6c16d2f91b73cf75ce14b15ca614a0fb94472f"
 NAMES = (
     "CC皮肤",
     "CC皮肤·机师服",
@@ -160,7 +160,7 @@ def validate(data, package, expected):
 
 
 def run(lab, kit_zip, baseline_zip, beta, mode, tmp, tool=None):
-    assert __debug__ and beta in (8, 9, 11)
+    assert __debug__ and beta in (8, 9, 11, 13)
     with tempfile.TemporaryDirectory(prefix="CC 测试 ", dir=tmp) as test:
         root = Path(test).resolve()
         app = clone(lab, beta, root)
@@ -245,7 +245,8 @@ def run(lab, kit_zip, baseline_zip, beta, mode, tmp, tool=None):
         if upgrade:
             assert voice
         found = action("scan")
-        assert found["canInstall"]
+        assert found["canInstall"] and found["canStage"]
+        assert found["gameVersion"] == f"2.8.2 beta{beta}"
         if upgrade:
             assert found["status"] == "待更新" and found["installedVersion"] == BASELINE
             assert found["outfits"][0]["slot"] == 6 and found["outfits"][0]["upgrade"]
@@ -296,7 +297,7 @@ if __name__ == "__main__":
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--tool", type=Path)
-    parser.add_argument("--beta", type=int, choices=[8, 9, 11], default=9)
+    parser.add_argument("--beta", type=int, choices=[8, 9, 11, 13], default=9)
     parser.add_argument(
         "--mode", choices=["clean", "upgrade", "white"], default="upgrade"
     )

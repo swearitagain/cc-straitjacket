@@ -38,6 +38,7 @@ PUBLISHED_PACKS = {
     "1.1.1": "d9da530500f17339a8f1952f5980fb5a9f841598acdb651daf04f89222e49c60",
     "2.0.0": "690c5553c8192cb9e49795b260d0237707cd5fbb716c9d2038ddd7f787f73233",
     "2.1.0": "a01705c124fc8edafcae221641293160b20e894405f4a0fe529100fc514f846b",
+    "2.1.1": "8275bff646155d52dd36f4059a6c16d2f91b73cf75ce14b15ca614a0fb94472f",
 }
 
 
@@ -82,11 +83,13 @@ IMPORT_DLL_BY_RELEASE = {
     "2.8.2-preview-8": "Import8.dll",
     "2.8.2-preview-9": "Import9.dll",
     "2.8.2-preview-11": "Import11.dll",
+    "2.8.2-preview-13": "Import11.dll",
 }
 DISPLAY_VERSION_BY_RELEASE = {
     "2.8.2-preview-8": "2.8.2 beta8",
     "2.8.2-preview-9": "2.8.2 beta9",
     "2.8.2-preview-11": "2.8.2 beta11",
+    "2.8.2-preview-13": "2.8.2 beta13",
 }
 
 # Older signed packages predate this launcher. Extend only their independently
@@ -94,6 +97,11 @@ DISPLAY_VERSION_BY_RELEASE = {
 BETA11_RUNTIME = {
     "Data/Runtime/Native/WardrobePanel/WardrobePanel.dll": "77853fe709f0765195eb2cae0042da1dcaedc5423bd6598469cf6f9d384e3a29",
     "Data/Runtime/Native/SponsorPose/NR-PoseRetarget.dll": "becfd97c7cfde76a78905630836aab6d1feddc9b5adcadf3123e933199f2e175",
+}
+# beta13 replaced only WardrobePanel. The pose runtime still matches beta11.
+BETA13_RUNTIME = {
+    **BETA11_RUNTIME,
+    "Data/Runtime/Native/WardrobePanel/WardrobePanel.dll": "5fe489c782f382a629ff888786ef1144b38dcb0980cdf312c7b63e31fea442ca",
 }
 LAUNCHER_135 = {
     "NightreignModLauncher.Core.dll": "e61d385056abe876e584420a1b56c64b6d27f3693ad26c5346059590565a9907",
@@ -121,6 +129,7 @@ def import_support(manifest):
     runtimes, launchers = dict(runtimes), dict(launchers)
     if "2.8.2-preview-9" in runtimes and "1.3.4" in launchers:
         runtimes.setdefault("2.8.2-preview-11", BETA11_RUNTIME)
+        runtimes.setdefault("2.8.2-preview-13", BETA13_RUNTIME)
         launchers.setdefault("1.3.5", {"importDll": "Import11.dll", "files": LAUNCHER_135})
         launchers.setdefault("1.3.6", {"importDll": "Import11.dll", "files": LAUNCHER_136})
         launchers.setdefault("1.3.7", {"importDll": "Import11.dll", "files": LAUNCHER_137})
@@ -1227,7 +1236,7 @@ def analyze(
 
     if supported_runtimes and supported_launchers:
         if release_id not in supported_runtimes:
-            version_errors.append(f"当前基米整合包版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11）")
+            version_errors.append(f"当前基米整合包版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11 / beta13）")
         else:
             for rel_dll, expected_hash in supported_runtimes[release_id].items():
                 fp = app / rel_dll
@@ -1267,7 +1276,7 @@ def analyze(
     else:
         supported = manifest.get("supportedVersions", {})
         if release_id not in supported or release_id not in IMPORT_DLL_BY_RELEASE:
-            version_errors.append(f"当前基米版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11）")
+            version_errors.append(f"当前基米版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11 / beta13）")
         else:
             for rel_dll, expected_hash in supported[release_id].items():
                 fp = app / rel_dll
@@ -1819,7 +1828,9 @@ def analyze(
         is_upgrade = False
         is_downgrade = False
         if inst_ver_tuple is not None and pack_ver_tuple is not None:
-            if inst_ver_tuple < pack_ver_tuple and (not all_skin_exact or not pose_exact_match):
+            # A compatibility release can keep every asset byte-identical.
+            # The receipt still advances; needsSkinStage controls actual reimport.
+            if inst_ver_tuple < pack_ver_tuple:
                 is_upgrade = True
             elif inst_ver_tuple > pack_ver_tuple:
                 is_downgrade = True

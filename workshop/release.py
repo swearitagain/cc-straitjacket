@@ -27,8 +27,8 @@ LABELS = {
     "chess_gown": "晚宴礼服",
     "gothic_witch": "觉醒魔女",
 }
-RELEASE_VERSION = "2.1.0"
-NOTES = "六套衣装长直发与跑停动态调整。支持基米 2.8.2 beta11 和新版启动器，支持单独恢复姿态登记。"
+RELEASE_VERSION = "2.1.1"
+NOTES = "适配基米 2.8.2 beta13，支持全新安装和损坏模型重建。六套衣装不变。"
 
 
 def shape(edition, entries, target):

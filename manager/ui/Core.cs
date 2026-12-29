@@ -7,8 +7,8 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("CC皮肤管理器")]
 [assembly: AssemblyProduct("CC皮肤")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.1.1.0")]
+[assembly: AssemblyFileVersion("2.1.1.0")]
 
 internal sealed class Outfit {
     public string id { get; set; }

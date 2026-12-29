@@ -1,20 +1,20 @@
-# CC皮肤管理器 2.1.0
+# CC皮肤管理器 2.1.1
 
 管理器支持按套选择、原槽更新、姿态登记修复、选择性卸载与单步撤销。玩家可从[项目首页](../README.md)获取含六套衣装的完整 ZIP。
 
 ## 单独使用管理器
 
-完整解压 GitHub Release 中的工具 ZIP，将 2.1.0 的 `CC皮肤.ccpack` 放在 EXE 旁，或者启动后选择和拖入离线包。管理器无需联网，也不会自动下载衣装。工具版使用六枚矢量图标，随衣装安装包提供的界面使用衣装头像。
+完整解压 GitHub Release 中的工具 ZIP，将正式签名的 `CC皮肤.ccpack` 放在 EXE 旁，或者启动后选择和拖入离线包。管理器无需联网，也不会自动下载衣装。工具版使用六枚矢量图标，随衣装安装包提供的界面使用衣装头像。
 
 ## 运行库与修复
 
-管理器独立核对基米 2.8.2 beta8、beta9、beta11 和启动器 1.3.3、1.3.4、1.3.5、1.3.6、1.3.7。保留签名包原有的版本约束，按已验证的运行库摘要补充旧签名包缺少的 beta11 和三个新版启动器的条目。
+管理器独立核对基米 2.8.2 beta8、beta9、beta11、beta13 和启动器 1.3.3、1.3.4、1.3.5、1.3.6、1.3.7。保留签名包原有的版本约束，按已验证的文件摘要补充旧签名包缺少的运行库和启动器条目。beta13 更换了衣柜模块，姿态模块沿用 beta11 的版本。启动器 1.3.7 继续使用 Import11.dll。
 
 旧版外观仍在但姿态登记被清空时，可先选择“修复”补回已装的登记。管理器核对磁盘姿态和原有安装记录，只改缺失的登记项。选择“安装 / 更新”才会导入新版部件。
 
 ### 支持的皮肤版本
 
-以[发布记录](https://github.com/swearitagain/cc-straitjacket/releases)和实际交付的皮肤包为准。1.0.0、1.1.0、1.1.1 是白衣单套，2.0.0 和 2.1.0 公开交付的是六套衣装版。1.1.0 只留存了发行 ZIP 的摘要，作为升级来源时需要原单套收据和匹配的白衣模型标识。
+以[发布记录](https://github.com/swearitagain/cc-straitjacket/releases)和实际交付的皮肤包为准。1.0.0、1.1.0、1.1.1 是白衣单套，2.0.0、2.1.0 和 2.1.1 公开交付的是六套衣装版。1.1.0 只留存了发行 ZIP 的摘要，作为升级来源时需要原单套收据和匹配的白衣模型标识。
 
 跨版本更新和补登只处理可识别的正式安装。相同版本修复要使用原包，包内容不同会停止写入。只有名字相同、没有来源凭据的不同外观不会被接管。
 
@@ -40,18 +40,21 @@ python -B -X utf8 .\manager\src\assets.py --python-home "$env:PYTHON314_HOME"
 
 ### 隔离回归
 
-[workshop_upgrade.py](tests/workshop_upgrade.py) 把测试用启动器复制到临时目录，从 ZIP 运行管理器，核对所有部件与表情、十位英雄的姿态编号及撤销后的文件。升级测试先用公开 1.1.1 原安装包生成单套安装记录，再核对公开 2.1.0 衣装包的 SHA-256。
+[workshop_upgrade.py](tests/workshop_upgrade.py) 把测试用启动器复制到临时目录，从 ZIP 运行管理器，核对所有部件与表情、十位英雄的姿态编号及撤销后的文件。升级测试先用公开 1.1.1 原安装包生成单套安装记录，再核对公开 2.1.1 衣装包的 SHA-256。
 
 ```powershell
 python -B -X utf8 manager\tests\workshop_upgrade.py --lab manager\lab --mode clean --beta 8 --package "$env:CC_PLAYER_ZIP"
+python -B -X utf8 manager\tests\workshop_upgrade.py --lab manager\lab --mode clean --beta 13 --package "$env:CC_PLAYER_ZIP"
 python -B -X utf8 manager\tests\workshop_upgrade.py --lab manager\lab --mode upgrade --beta 9 --baseline "$env:CC_111_ZIP" --package "$env:CC_PLAYER_ZIP"
 ```
 
 只测白衣时使用 --mode white。追加 --tool 指向独立工具 ZIP，可验证它加载外置 ccpack 的行为。
 
+在 beta13 上，完整包已验证六套同时安装到第 25 至 30 格、38 个近远景部件、表情与姿态、原槽升级和撤销。工具版另测了第 30 格的头部近景、远景和表情同时损坏后的重建。2.1.0 与 2.1.1 使用相同的衣装资源，更新收据时不会重复导入校验完好的模型。
+
 ## 送审文件
 
-[本版校验清单](contents-v2.1.0.json)记录完整安装包和 26 个送审文件的摘要。除 13 个 EXE、DLL 外，还包括 manager.py、cc_stream.py、启动脚本和 10 个 Python 扩展模块。程序文件均来自完整下载包。同名版本的 GitHub 独立工具使用内置图标，其窗口程序与完整安装包存在图标差别。
+[本版校验清单](contents-v2.1.1.json)记录完整安装包和 26 个送审文件的摘要。除 13 个 EXE、DLL 外，还包括 manager.py、cc_stream.py、启动脚本和 10 个 Python 扩展模块。程序文件均来自完整下载包。同名版本的 GitHub 独立工具使用内置图标，其窗口程序与完整安装包存在图标差别。
 
 ## 代码结构
 
