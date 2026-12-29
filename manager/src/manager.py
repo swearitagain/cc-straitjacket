@@ -31,14 +31,102 @@ PACK_SCHEMA = "CCSkin.Pack.v4"
 DEFAULT_PACK = ROOT / f"{PRODUCT}.ccpack"
 BRIDGE_EXE = ROOT / "Bridge.exe"
 
+# Published skin payloads only. Installer revisions and launcher versions are independent.
+# Identity is the signed .ccpack/.gmpack itself, not an outer ZIP or an EXE.
+PUBLISHED_PACKS = {
+    "1.0.0": "66774f5918f83e8c63be4be669e49ac2e46b271353dec53ac8f96d818f41e891",
+    "1.1.1": "d9da530500f17339a8f1952f5980fb5a9f841598acdb651daf04f89222e49c60",
+    "2.0.0": "690c5553c8192cb9e49795b260d0237707cd5fbb716c9d2038ddd7f787f73233",
+    "2.1.0": "a01705c124fc8edafcae221641293160b20e894405f4a0fe529100fc514f846b",
+}
+
+
+def published_pack(version: str, digest: str) -> bool:
+    if not isinstance(version, str) or version not in PUBLISHED_PACKS or not isinstance(digest, str):
+        return False
+    return digest.lower() == PUBLISHED_PACKS[version]
+
+
+def published_receipt(receipt):
+    """The 1.1.0 release has an archived outer ZIP hash only. Recognize its original V1 receipt as a source only."""
+    old = receipt.get("version")
+    if old != "1.1.0":
+        return published_pack(old, receipt.get("packSha256"))
+    outfits = receipt.get("outfits", {})
+    white = outfits.get("straitjacket", {})
+    return bool(
+        receipt.get("singleOutfitReceipt") and receipt.get("variant") == "glow-switch"
+        and re.fullmatch(r"[0-9a-fA-F]{64}", str(receipt.get("packSha256", "")))
+        and set(outfits) == {"straitjacket"} and white.get("version") == old
+        and white.get("skinPrint") == "12ddfe5fcffefbfbf3fa14024a10c7f5"
+        and len(white.get("skinFiles") or {}) == 8
+    )
+
+
+def migration_problem(receipt, version, digest):
+    """A repair can use the installed package; only published packages can be upgrade baselines."""
+    if not receipt:
+        return ""
+    old = str(receipt.get("version", ""))
+    previous = receipt.get("packSha256")
+    if old == version:
+        if previous and previous == digest:
+            return ""
+        return "同一版本的安装包与原安装记录不一致。请使用原包核验，已保留现有文件。"
+    if not published_receipt(receipt) or not published_pack(version, digest):
+        return "仅支持已发布皮肤版本之间的升级。请使用原安装包管理现有内容。"
+    return ""
+
+
 IMPORT_DLL_BY_RELEASE = {
     "2.8.2-preview-8": "Import8.dll",
     "2.8.2-preview-9": "Import9.dll",
+    "2.8.2-preview-11": "Import11.dll",
 }
 DISPLAY_VERSION_BY_RELEASE = {
     "2.8.2-preview-8": "2.8.2 beta8",
     "2.8.2-preview-9": "2.8.2 beta9",
+    "2.8.2-preview-11": "2.8.2 beta11",
 }
+
+# Older signed packages predate this launcher. Extend only their independently
+# versioned tables. A package's explicit entry always takes precedence.
+BETA11_RUNTIME = {
+    "Data/Runtime/Native/WardrobePanel/WardrobePanel.dll": "77853fe709f0765195eb2cae0042da1dcaedc5423bd6598469cf6f9d384e3a29",
+    "Data/Runtime/Native/SponsorPose/NR-PoseRetarget.dll": "becfd97c7cfde76a78905630836aab6d1feddc9b5adcadf3123e933199f2e175",
+}
+LAUNCHER_135 = {
+    "NightreignModLauncher.Core.dll": "e61d385056abe876e584420a1b56c64b6d27f3693ad26c5346059590565a9907",
+    "NightreignModLauncher.Infrastructure.dll": "77700d1200297efbc2d4cead5ff74a849378764df0e1efb03fdc07795e071258",
+    "coreclr.dll": "bbbcaedb369617695280caaa60cda1aba4fa3c5b557532a89d9f4a9174a5b692",
+}
+
+# Same SkinService contract, compiled against the earlier assembly.
+LAUNCHER_136 = {
+    **LAUNCHER_135,
+    "NightreignModLauncher.Infrastructure.dll": "8bb0ef3121c8191e3f23b42d3c3bba06f0a57bda1fac8e26fadd42db842a0f23",
+}
+LAUNCHER_137 = {
+    "NightreignModLauncher.Core.dll": "790dd387b11869b354cf693529fe0899e76db7bc369c3f4da2a5dfe6d4e396b1",
+    "NightreignModLauncher.Infrastructure.dll": "a22a14717dcdfb567fd0525bc5bb14e31748d6aea2d07f9aed6f3a28a9546126",
+    "coreclr.dll": "bbbcaedb369617695280caaa60cda1aba4fa3c5b557532a89d9f4a9174a5b692",
+}
+
+
+def import_support(manifest):
+    runtimes = manifest.get("supportedRuntimes")
+    launchers = manifest.get("supportedLaunchers")
+    if not runtimes or not launchers:
+        return runtimes, launchers
+    runtimes, launchers = dict(runtimes), dict(launchers)
+    if "2.8.2-preview-9" in runtimes and "1.3.4" in launchers:
+        runtimes.setdefault("2.8.2-preview-11", BETA11_RUNTIME)
+        launchers.setdefault("1.3.5", {"importDll": "Import11.dll", "files": LAUNCHER_135})
+        launchers.setdefault("1.3.6", {"importDll": "Import11.dll", "files": LAUNCHER_136})
+        launchers.setdefault("1.3.7", {"importDll": "Import11.dll", "files": LAUNCHER_137})
+    return runtimes, launchers
+
+
 ACTION_LABEL = {
     "install": "安装 / 更新",
     "repair": "修复",
@@ -214,7 +302,7 @@ def inspect_pack(pack_path: Path, full: bool = True) -> tuple[dict[str, Any], st
         raise ManagerError(f"缺少签名校验组件：{BRIDGE_EXE.name}，请保留完整管理器目录。")
     assert_no_reparse(BRIDGE_EXE)
 
-    pack_sha = sha256_file(pack_path) if full else ""
+    pack_sha = sha256_file(pack_path)
     try:
         z = zipfile.ZipFile(pack_path, "r")
     except zipfile.BadZipFile as exc:
@@ -506,6 +594,7 @@ def read_receipt(state_dir: Path) -> dict[str, Any] | None:
         if data.get("product") != PRODUCT or data.get("id") != PACK_ID:
             return None
         if data.get("schema") == "CCSkin.Receipt.v2" and isinstance(data.get("outfits"), dict):
+            data.pop("singleOutfitReceipt", None)
             return data
         # The workshop release installed a single white outfit with a v1 receipt.
         if data.get("schema") != "CCSkin.Receipt.v1":
@@ -524,6 +613,7 @@ def read_receipt(state_dir: Path) -> dict[str, Any] | None:
             }
         return {
             "schema": "CCSkin.Receipt.v2",
+            "singleOutfitReceipt": True,
             "product": PRODUCT,
             "id": PACK_ID,
             "app": data.get("app", ""),
@@ -1130,15 +1220,14 @@ def analyze(
     ctx["releaseId"] = release_id
     ctx["gameVersion"] = DISPLAY_VERSION_BY_RELEASE.get(release_id, release_id or "未知版本")
 
-    supported_runtimes = manifest.get("supportedRuntimes")
-    supported_launchers = manifest.get("supportedLaunchers")
+    supported_runtimes, supported_launchers = import_support(manifest)
     version_errors = []
     matched_launcher = None
     matched_import_dll = None
 
     if supported_runtimes and supported_launchers:
         if release_id not in supported_runtimes:
-            version_errors.append(f"当前基米整合包版本 {release_id or '未知'} 不在支持列表（仅适配 beta8 / beta9）")
+            version_errors.append(f"当前基米整合包版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11）")
         else:
             for rel_dll, expected_hash in supported_runtimes[release_id].items():
                 fp = app / rel_dll
@@ -1167,15 +1256,18 @@ def analyze(
                     matched_import_dll = lmeta.get("importDll")
                     break
             if matched_launcher is None:
-                version_errors.append("启动器程序集版本不在支持列表（仅适配启动器 1.3.3 / 1.3.4）")
+                version_errors.append("启动器程序集版本不在支持列表（已适配启动器 1.3.3 / 1.3.4 / 1.3.5 / 1.3.6 / 1.3.7）")
             else:
+                if matched_import_dll not in IMPORT_DLL_BY_RELEASE.values():
+                    raise ManagerError("离线包指定了未知导入模块。")
                 import_dll = ROOT / matched_import_dll
+                assert_no_reparse(import_dll)
                 if not import_dll.is_file():
                     version_errors.append(f"管理器缺少对应导入模块：{import_dll.name}")
     else:
         supported = manifest.get("supportedVersions", {})
         if release_id not in supported or release_id not in IMPORT_DLL_BY_RELEASE:
-            version_errors.append(f"当前基米版本 {release_id or '未知'} 不在支持列表（仅适配 beta8 / beta9）")
+            version_errors.append(f"当前基米版本 {release_id or '未知'} 不在支持列表（已适配 beta8 / beta9 / beta11）")
         else:
             for rel_dll, expected_hash in supported[release_id].items():
                 fp = app / rel_dll
@@ -1317,7 +1409,6 @@ def analyze(
     # 6. Match every outfit in manifest["outfits"] against user-skins.json (2-pass to avoid cross-outfit collision)
     receipt_outfits = dict((receipt or {}).get("outfits", {}))
     pose_ours_map: dict[str, bool] = {}
-    pose_ids_map: dict[str, set[int]] = {}
     matched_rows_by_oid: dict[str, list[dict[str, Any]]] = {}
     claimed_row_slots: set[int] = set()
 
@@ -1328,28 +1419,12 @@ def analyze(
         p_path = pose_dir / pm["file"]
         p_ours = is_legacy_pose_ours(p_path, pm["targetBoneNamesSha256"], pm["internalName"])
         pose_ours_map[oid] = p_ours
-        p_ids: set[int] = set()
-        if p_ours:
-            try:
-                p_ids = set(json.loads(p_path.read_bytes().decode("utf-8-sig")).get("skinIds", []))
-            except Exception:
-                p_ids = set()
-        pose_ids_map[oid] = p_ids
-
-        known_names = {sm["name"].casefold(), *(n.casefold() for n in sm.get("legacyNames", []))}
         o_rec = receipt_outfits.get(oid)
         matches = []
         for r in rows:
             is_print = r.get("print") == sm["print"]
             is_rec_slot = bool(o_rec and r["slot"] == o_rec.get("slot") and r.get("source") == sm["sourceModel"])
-            is_legacy = (
-                str(r.get("name", "")).casefold() in known_names
-                and r.get("source") == sm["sourceModel"]
-                and r.get("hero") == -1
-                and p_ours
-                and set(slot_skin_ids(r["slot"])) <= p_ids
-            )
-            if is_print or is_rec_slot or is_legacy:
+            if is_print or is_rec_slot:
                 matches.append(r)
                 claimed_row_slots.add(r["slot"])
         matched_rows_by_oid[oid] = matches
@@ -1723,11 +1798,7 @@ def analyze(
             and not row_meta_issues
             and face_state == "ok"
         )
-        is_legacy = (
-            o_rec is None
-            and our_row is not None
-            and (name_is_legacy or bool(lod_same_as_hq) or face_state == "missing" or not all_skin_exact)
-        )
+        is_legacy = o_rec is None and our_row is not None and not all_skin_exact
         is_managed = o_rec is not None or (all_skin_exact and pose_exact_match)
         st["managed"] = is_managed
         st["isLegacy"] = is_legacy
@@ -1747,9 +1818,7 @@ def analyze(
 
         is_upgrade = False
         is_downgrade = False
-        if is_legacy:
-            is_upgrade = True
-        elif inst_ver_tuple is not None and pack_ver_tuple is not None:
+        if inst_ver_tuple is not None and pack_ver_tuple is not None:
             if inst_ver_tuple < pack_ver_tuple and (not all_skin_exact or not pose_exact_match):
                 is_upgrade = True
             elif inst_ver_tuple > pack_ver_tuple:
@@ -1920,6 +1989,24 @@ def analyze(
         ctx["ok"] = True
         return ctx
 
+    problem = migration_problem(receipt, manifest["version"], pack_sha)
+    # A partial installation can retain an older outfit. Check even when its files match
+    # the selected pack. Ignore separate outfits that this pack does not manage.
+    receipt_version = (receipt or {}).get("version")
+    if any(
+        st["isLegacy"] or (
+            st["receipt"] is not None and st["installedVersion"] != receipt_version
+            and st["installedVersion"] not in PUBLISHED_PACKS
+        )
+        for st in installed_outfits
+    ):
+        problem = "无法确认已装衣装的正式发布版本，已保留原槽位和现有文件。"
+    if problem:
+        ctx.update(status="不兼容", message=problem, canInstall=False, canRepair=False,
+                   canUninstall=False, fatalBlock=True)
+        ctx["items"].append({"name": "安装包与收据", "state": "不兼容", "detail": problem})
+        return ctx
+
     # Uninstall availability: at least one selected outfit is installed & managed, OR (no managed outfits & voice is managed)
     selected_managed = [st for st in outfits_state if st["selected"] and st["managed"]]
     ctx["canUninstall"] = bool(selected_managed) or (not managed_outfits and bool(voice_info["managed"]))
@@ -1986,12 +2073,9 @@ def analyze(
         need_stage = selected_install_needs_stage or (any_repair_needed and repair_needs_stage)
         if need_stage and ctx["runtimeMode"] != "full":
             ctx["canInstall"] = False
-            ctx["canRepair"] = bool(any_repair_needed and not repair_needs_stage)
-            ctx["status"] = "需修复" if ctx["canRepair"] else "版本不支持"
-            ctx["message"] = (
-                f"当前基米 {ctx['gameVersion']} 处于兼容模式，暂不支持导入新模型；"
-                + ("但可先点击「修复」恢复丢失的姿态登记。" if ctx["canRepair"] else "请等待新版管理器适配后再安装或升级外观。")
-            )
+            ctx["canRepair"] = False
+            ctx["status"] = "版本不支持"
+            ctx["message"] = f"当前基米 {ctx['gameVersion']} 处于兼容模式，无法重新导入模型。"
         elif need_stage and game_dir is None:
             ctx["canInstall"] = False
             ctx["canRepair"] = False
@@ -2033,7 +2117,97 @@ def analyze(
                 f"「{PRODUCT}」v{ctx['installedVersion']} 已完整安装：{done_desc}，全部受管文件校验通过{compat_tail}。"
             )
 
+    if not any_downgrade and any(s["isUpgrade"] for s in installed_outfits):
+        # Upgrading and recovering existing registrations are distinct operations.
+        owned = {s["slot"]: (s["meta"]["pose"]["file"], s["receipt"]) for s in installed_outfits}
+        candidates = find_unregistered_custom_poses(pose_dir, pose_cfg, rows, set(), set(), registered)
+        plan_registration_repair(ctx, rows, candidates, owned)
     return ctx
+
+
+def plan_registration_repair(ctx, rows, candidates, owned):
+    """An update pack must never supply a different version's pose or receipt."""
+    root = ctx["app"] / "Data"
+    user = root / "Skins/_user"
+    pose = root / "Runtime/Native/SponsorPose/pose-retarget"
+    rows_by_slot = {row["slot"]: row for row in rows}
+    checks = {}
+    for path in (user / "user-skins.json", pose / "config.toml", ctx["stateDir"] / "receipt.json"):
+        assert_no_reparse(path)
+        checks[path] = sha256_file(path) if path.is_file() else None
+    ready = []
+    for entry in candidates:
+        slot = entry["slot"]
+        row = rows_by_slot[slot]
+        extra = {}
+        if slot in owned:
+            filename, old = owned[slot]
+            if (not old or old.get("slot") != slot or old.get("model") != 7900 + slot
+                    or entry["file"] != filename or old.get("poseFile", {}).get(filename) != entry["sha256"]
+                    or not old.get("skinPrint") or old["skinPrint"] != row.get("print")):
+                continue
+            recorded = old.get("skinFiles") or {}
+            if not recorded or recorded != {r["name"]: r["sha256"] for r in row["files"]}:
+                continue
+            for name, expected in recorded.items():
+                if not re.fullmatch(r"(hd|bd|am|lg)_m_" + str(7900 + slot) + r"(_l)?\.partsbnd\.dcx", name):
+                    break
+                part = user / "content/parts" / name
+                assert_no_reparse(part)
+                if not part.is_file() or sha256_file(part) != expected:
+                    break
+                extra[part] = expected
+            if len(extra) != len(recorded):
+                continue
+        checks.update(extra)
+        checks[pose / entry["file"]] = entry["sha256"]
+        ready.append(entry)
+    ctx["registrationOnly"] = True
+    ctx["registrationChecks"] = checks
+    ctx["registrationPlan"] = ready
+    ctx["canRepair"] = bool(ready)
+    if ready:
+        if not ctx["canInstall"]:
+            ctx["status"] = "需修复"
+        ctx["message"] += f" “修复”仅补回 {len(ready)} 套现有姿态登记，保留已装模型、语音和版本。"
+    elif not ctx["canInstall"]:
+        ctx["message"] += " 没有能安全补登的现有姿态，请使用匹配的安装包。"
+
+
+def repair_registrations(ctx):
+    """Only config.toml may change. No reads of the selected pack's asset payloads."""
+    app, state = ctx["app"], ctx["stateDir"]
+    checks, entries = ctx["registrationChecks"], ctx["registrationPlan"]
+    if not entries or not ctx.get("canRepair"):
+        raise ManagerError("没有可安全补登的姿态。")
+    if sha256_file(ctx["packPath"]) != ctx["packSha256"]:
+        raise ManagerError("离线包在检测后发生变化，请重新检测。")
+    for path, digest in checks.items():
+        assert_no_reparse(path)
+        if (sha256_file(path) if path.is_file() else None) != digest:
+            raise ManagerError(f"{path.name} 在检测后发生变化，请重新检测。")
+    rel = "Runtime/Native/SponsorPose/pose-retarget/config.toml"
+    path = app / "Data" / rel
+    raw = path.read_bytes()
+    if sha256_bytes(raw) != checks[path]:
+        raise ManagerError("姿态登记表已变化，请重新检测。")
+    original = tomllib.loads(raw.decode("utf-8-sig")).get("profiles", [])
+    for entry in entries:
+        raw = update_config_toml_bytes(raw, entry["file"], entry["sha256"])
+    final = tomllib.loads(raw.decode("utf-8-sig"))["profiles"]
+    if len(final) != len(original) + len(entries) or any(item not in final for item in original):
+        raise ManagerError("补登计划与现有登记冲突，请重新检测。")
+    if running_game_processes():
+        raise ManagerError("请先完全退出游戏和启动器。")
+    backup = apply_transaction(app, state, "repair", {rel: raw}, ctx["receipt"])
+    msg = f"已补回 {len(entries)} 套现有姿态登记。模型、语音和安装版本保持原样。"
+    return {
+        "ok": True, "status": "完成", "message": msg, "app": str(app),
+        "gameVersion": ctx["gameVersion"], "installedVersion": ctx["installedVersion"],
+        "packageVersion": ctx["packageVersion"], "canInstall": ctx["canInstall"],
+        "canRepair": False, "canUndo": True, "canUninstall": ctx["canUninstall"],
+        "items": [], "logs": [msg, "、".join(e["file"] for e in entries), f"备份保存在 {backup}"],
+    }
 
 
 def _append_voice_row(
@@ -2268,6 +2442,10 @@ def apply_transaction(
         if new_receipt is not None
         else None
     )
+    if (action == "repair" and set(data_ops) == {"Runtime/Native/SponsorPose/pose-retarget/config.toml"}
+            and new_receipt == read_receipt(state_dir)):
+        # A registration-only transaction must preserve even legacy receipt formatting.
+        receipt_bytes = receipt_path.read_bytes() if receipt_path.is_file() else None
     if receipt_bytes is None:
         if receipt_path.exists():
             effective.append(("state", "receipt.json", receipt_path, None))
@@ -2419,6 +2597,8 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
         raise ManagerError(ctx["message"] or "当前状态不可执行安装或更新。")
     if action == "repair" and not ctx["canRepair"]:
         raise ManagerError(ctx["message"] or "当前状态无需修复或不可执行修复。")
+    if action == "repair" and ctx.get("registrationOnly"):
+        return repair_registrations(ctx)
 
     app: Path = ctx["app"]
     data_dir = app / "Data"
@@ -2465,64 +2645,58 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
                 raise ManagerError(f"套装「{st['label']}」没有可用自制槽位（30 格已满）。")
             model = 7900 + target_slot
 
-            staged_this = False
             if st["needsSkinStage"]:
                 if ctx["runtimeMode"] != "full":
-                    if action == "repair" and (st["needsPoseWrite"] or ctx.get("unregisteredPeers")):
-                        logs.append(f"新版本兼容模式：保留「{st['label']}」现有外观文件，仅恢复姿态登记。")
-                    else:
-                        raise ManagerError(f"当前基米 {ctx['gameVersion']} 尚未收录导入模块，无法导入「{st['label']}」。")
-                else:
-                    if ctx["gameDir"] is None:
-                        raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
-                    logs.append(f"正在隔离导入「{st['label']}」（{sm['name']}）到第 {target_slot + 1} 格（{model}）…")
-                    if library is None:
-                        library = stream_module().Library(zf, manifest, ctx["gameDir"], ROOT/"runtime", on_part)
-                    staged_files, new_row = stage_skin_import(
-                        library=library,
-                        app=app,
-                        import_dll_name=ctx["importDllName"],
-                        game_dir=ctx["gameDir"],
-                        outfit_meta=om,
-                        target_slot=target_slot,
-                    )
-                    other_rows = [r for s, r in rows_by_slot.items() if s != target_slot]
-                    for m in sm.get("materials", []):
-                        rel = f"Skins/_user/materials/{m['key']}.matbin"
-                        mp = data_dir / rel
-                        if mp.is_file() and sha256_file(mp) != m["sha256"]:
-                            used_by_other = any(
-                                om2.get("key") == m["key"] for r in other_rows for om2 in r.get("materials", [])
-                            )
-                            if used_by_other:
-                                raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
+                    raise ManagerError(f"当前基米 {ctx['gameVersion']} 尚未收录导入模块，无法导入「{st['label']}」。")
+                if ctx["gameDir"] is None:
+                    raise ManagerError("缺少有效的游戏本体目录（nightreign.exe / oo2core_9_win64.dll），无法执行导入。")
+                logs.append(f"正在隔离导入「{st['label']}」（{sm['name']}）到第 {target_slot + 1} 格（{model}）…")
+                if library is None:
+                    library = stream_module().Library(zf, manifest, ctx["gameDir"], ROOT/"runtime", on_part)
+                staged_files, new_row = stage_skin_import(
+                    library=library,
+                    app=app,
+                    import_dll_name=ctx["importDllName"],
+                    game_dir=ctx["gameDir"],
+                    outfit_meta=om,
+                    target_slot=target_slot,
+                )
+                other_rows = [r for s, r in rows_by_slot.items() if s != target_slot]
+                for m in sm.get("materials", []):
+                    rel = f"Skins/_user/materials/{m['key']}.matbin"
+                    mp = data_dir / rel
+                    if mp.is_file() and sha256_file(mp) != m["sha256"]:
+                        used_by_other = any(
+                            om2.get("key") == m["key"] for r in other_rows for om2 in r.get("materials", [])
+                        )
+                        if used_by_other:
+                            raise ManagerError(f"材质 {m['key']}.matbin 已被其他皮肤以不同内容占用，停止写入。")
 
-                    # Five outfits have their legs on BD. Retire only the two
-                    # verified leg pieces belonging to the previously managed outfit.
-                    prev = rows_by_slot.get(target_slot)
-                    proof = st.get("receipt") or {}
-                    if prev and "lg" in prev.get("parts",[]) and "lg" not in new_row["parts"]:
-                        if prev.get("model") != model or prev.get("source") != sm["sourceModel"]:
-                            raise ManagerError("旧腿部文件归属不明，已停止更新。")
-                        known = {v["name"]: v["sha256"] for v in prev["files"]}
-                        for suffix in ("","_l"):
-                            leaf = f"lg_m_{model}{suffix}.partsbnd.dcx"
-                            rel = "Skins/_user/content/parts/" + leaf
-                            fp = data_dir / rel
-                            if not fp.exists():
-                                continue
-                            assert_no_reparse(fp)
-                            if (not fp.is_file() or sha256_file(fp) != known.get(leaf)
-                                    or any(x.get("name")==leaf for r in other_rows for x in r.get("files",[]))
-                                    or (proof and proof.get("skinFiles",{}).get(leaf) != known.get(leaf))):
-                                raise ManagerError(f"旧腿部文件已被修改或占用，已保留原文件并停止更新（{leaf}）。")
-                            data_ops[rel] = None
-                        logs.append(f"「{st['label']}」腿和鞋已合入主体，旧部件纳入撤销备份。")
-                    data_ops.update(staged_files)
-                    rows_by_slot[target_slot] = new_row
-                    user_skins_changed = True
-                    staged_this = True
-                    logs.append(f"「{st['label']}」第 {target_slot + 1} 格（{model}）{len(new_row['files'])} 个部件与表情文件全部通过签名校验。")
+                # Five outfits have their legs on BD. Retire only the two
+                # verified leg pieces belonging to the previously managed outfit.
+                prev = rows_by_slot.get(target_slot)
+                proof = st.get("receipt") or {}
+                if prev and "lg" in prev.get("parts",[]) and "lg" not in new_row["parts"]:
+                    if prev.get("model") != model or prev.get("source") != sm["sourceModel"]:
+                        raise ManagerError("旧腿部文件归属不明，已停止更新。")
+                    known = {v["name"]: v["sha256"] for v in prev["files"]}
+                    for suffix in ("","_l"):
+                        leaf = f"lg_m_{model}{suffix}.partsbnd.dcx"
+                        rel = "Skins/_user/content/parts/" + leaf
+                        fp = data_dir / rel
+                        if not fp.exists():
+                            continue
+                        assert_no_reparse(fp)
+                        if (not fp.is_file() or sha256_file(fp) != known.get(leaf)
+                                or any(x.get("name")==leaf for r in other_rows for x in r.get("files",[]))
+                                or (proof and proof.get("skinFiles",{}).get(leaf) != known.get(leaf))):
+                            raise ManagerError(f"旧腿部文件已被修改或占用，已保留原文件并停止更新（{leaf}）。")
+                        data_ops[rel] = None
+                    logs.append(f"「{st['label']}」腿和鞋已合入主体，旧部件纳入撤销备份。")
+                data_ops.update(staged_files)
+                rows_by_slot[target_slot] = new_row
+                user_skins_changed = True
+                logs.append(f"「{st['label']}」第 {target_slot + 1} 格（{model}）{len(new_row['files'])} 个部件与表情文件全部通过签名校验。")
             else:
                 logs.append(f"「{st['label']}」第 {target_slot + 1} 格（{model}）外观与表情文件均已完整，跳过重复写入。")
 
@@ -2539,13 +2713,8 @@ def do_install_or_repair(ctx: dict[str, Any], action: str) -> dict[str, Any]:
                 logs.append(f"「{st['label']}」姿态配置与 config.toml 已一致，保持原样。")
 
             expected_slot = sm["slots"][str(target_slot)]
-            o_ver = (
-                manifest["version"]
-                if (staged_this or not st["needsSkinStage"])
-                else ((st["receipt"] or {}).get("version") or manifest["version"])
-            )
             new_receipt_outfits[oid] = {
-                "version": o_ver,
+                "version": manifest["version"],
                 "slot": target_slot,
                 "model": model,
                 "skinPrint": sm["print"],
@@ -2883,17 +3052,19 @@ def format_check_report(ctx: dict[str, Any]) -> dict[str, Any]:
         "gameVersion": ctx["gameVersion"],
         "installedVersion": ctx["installedVersion"],
         "packageVersion": ctx["packageVersion"],
+        "localTrial": bool(ctx.get("packageVersion")) and not published_pack(ctx["packageVersion"], ctx.get("packSha256")),
         "status": ctx["status"],
         "slot": _slot_summary_text(outfits_state),
         "availableSlots": ctx.get("availableSlots", []),
         "blocked": bool(ctx["running"] or ctx.get("clothesConflict",ctx["hasConflict"]) or ctx["fatalBlock"] or any(r.get("isDowngrade") for r in outfits_state)),
-        "canStage": bool(ctx.get("gameDir") and ctx["runtimeMode"]=="full"),
+        "canStage": bool(ctx.get("gameDir") and ctx["runtimeMode"]=="full" and not ctx["fatalBlock"]),
         "voiceState": (ctx.get("voiceInfo") or {}).get("state","unknown"),
         "running": ctx["running"],
         "installedCount": installed_count,
         "voice": voice_ok,
         "canInstall": bool(ctx["canInstall"]),
         "canRepair": bool(ctx["canRepair"]),
+        "registrationOnly": bool(ctx.get("registrationOnly") and ctx["canRepair"]),
         "canUninstall": bool(ctx["canUninstall"]),
         "canUndo": bool(ctx["canUndo"]),
         "outfits": _serialize_outfits_summary(outfits_state),

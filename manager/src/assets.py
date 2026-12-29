@@ -67,7 +67,7 @@ def inputs(distribution, archive):
 def stage(distribution, output):
     if output == distribution or output.is_relative_to(distribution):
         raise ValueError("Choose a separate build directory")
-    for name in ("Bridge.exe", "Import8.dll", "Import9.dll", "CC皮肤管理器.exe"):
+    for name in ("Bridge.exe", "Import8.dll", "Import9.dll", "Import11.dll", "CC皮肤管理器.exe"):
         if not (output / name).is_file():
             raise ValueError("Compile the bridge and UI before staging the runtime")
     with tempfile.TemporaryDirectory(prefix="cc-runtime-") as td:

@@ -99,7 +99,7 @@
      <TextBlock Text="C.C." FontFamily="Baskerville Old Face" FontSize="33" Foreground="#EFF3DA" Margin="12,1,16,0" VerticalAlignment="Center"/>
      <Border Width="1" Height="18" Background="#52605C" Margin="0,0,15,0"/>
      <TextBlock Text="皮肤管理器" FontWeight="DemiBold" VerticalAlignment="Center" FontSize="18"/>
-     <TextBlock Name="Version" Text="v2.0.0" Foreground="{StaticResource muted}" Margin="10,3,0,0" VerticalAlignment="Center" FontSize="13"/>
+     <TextBlock Name="Version" Text="" Foreground="{StaticResource muted}" Margin="10,3,0,0" VerticalAlignment="Center" FontSize="13"/>
     </StackPanel>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,21,0">
      <Button Name="Package" Style="{StaticResource plain}" ToolTip="选择本地 .ccpack 更新包" Content="选择更新包"/>

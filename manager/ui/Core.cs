@@ -7,8 +7,8 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("CC皮肤管理器")]
 [assembly: AssemblyProduct("CC皮肤")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 internal sealed class Outfit {
     public string id { get; set; }
@@ -31,6 +31,7 @@ internal sealed class Report {
     public bool ok { get; set; }
     public bool canInstall { get; set; }
     public bool canRepair { get; set; }
+    public bool registrationOnly { get; set; }
     public bool canUninstall { get; set; }
     public bool canUndo { get; set; }
     public bool voice { get; set; }
@@ -39,6 +40,7 @@ internal sealed class Report {
     public string message { get; set; }
     public string gameVersion { get; set; }
     public string packageVersion { get; set; }
+    public bool localTrial { get; set; }
     public string status { get; set; }
     public string voiceState { get; set; }
     public string[] logs { get; set; }

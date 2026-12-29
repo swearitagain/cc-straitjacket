@@ -159,7 +159,7 @@ internal sealed partial class Manager {
     }
     void Show(Report r,bool reset) {
         report=r;
-        Txt("Version").Text="v"+(String.IsNullOrWhiteSpace(r.packageVersion)?"2.0.0":r.packageVersion);
+        Txt("Version").Text=r.localTrial?"本地试装 · 待验收":(String.IsNullOrWhiteSpace(r.packageVersion)?"":"v"+r.packageVersion);
         Txt("Game").Text=r.gameVersion??"";
         BindCards(r.outfits,reset);Replan();
     }
@@ -197,7 +197,7 @@ internal sealed partial class Manager {
             if(!Confirm(question))return;
         }
         if(action=="undo" && !Confirm("按上次备份恢复文件与槽位？\n如有文件被其他程序改动，将停止恢复。"))return;
-        if(action=="repair" && !Confirm("修复已安装内容与缺失的姿态登记？\n本次会检查全部已装衣装，同时补回能确认归属的自制姿态登记。"))return;
+        if(action=="repair" && !Confirm(report.registrationOnly?"只补回已安装皮肤的姿态登记？模型、语音和版本保持不变。":"修复已安装内容与缺失的姿态登记？\n本次会检查全部已装衣装，同时补回能确认归属的自制姿态登记。"))return;
         var selected=Selected;
         SetBusy(true,true);Report change;
         try {change=await Call(action,selected);}

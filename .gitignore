@@ -45,6 +45,8 @@ __pycache__/
 *.json
 *.toml
 !manager/src/versions.json
+!manager/src/extra-launchers.json
+!manager/contents-v2.1.0.json
 .env*
 .vscode/
 .idea/

@@ -27,7 +27,8 @@ LABELS = {
     "chess_gown": "晚宴礼服",
     "gothic_witch": "觉醒魔女",
 }
-NOTES = "6 套可选皮肤，支持原槽升级和独立配件。最高 2K 贴图，包含独立远景。新增魔女头纱开关，优化长发、礼服和披萨待机。"
+RELEASE_VERSION = "2.1.0"
+NOTES = "六套衣装长直发与跑停动态调整。支持基米 2.8.2 beta11 和新版启动器，支持单独恢复姿态登记。"
 
 
 def shape(edition, entries, target):
@@ -68,7 +69,7 @@ def specs(edition, entries, target):
     return result
 
 
-def tables(items, entries, kit, lab, threads):
+def tables(items, entries, kit, lab, threads, beta11_app=None):
     slot_tables.KIT, slot_tables.LAB, slot_tables.GAME_STUB = kit, lab, lab / "Game"
     folder = mkdir(ART / "scratch")
     jobs = []
@@ -80,8 +81,9 @@ def tables(items, entries, kit, lab, threads):
             source=entries[row["id"]][1]["sourceModel"],
             zip=row["skinZip"],
             out=dest,
+            beta11App=beta11_app,
         )
-        for beta in (8, 9):
+        for beta in (8, 9, 11):
             for slot in range(30):
                 jobs.append((spec, beta, slot, folder))
     with ThreadPoolExecutor(threads) as pool:
@@ -94,11 +96,14 @@ def tables(items, entries, kit, lab, threads):
 
 def pose_index(lab):
     index = {}
-    for beta in (8, 9):
+    for beta in (8, 9, 11):
         root = (
             lab
             / f"beta{beta}/Launcher/App/Data/Runtime/Native/SponsorPose/pose-retarget"
         )
+        # Cache only fixtures. Do not embed local user registrations from a live reference.
+        if beta == 11 and not (root / "config.toml").exists():
+            continue
         registry = tomllib.loads((root / "config.toml").read_text(encoding="utf-8-sig"))
         for row in registry["profiles"]:
             path = child(root, row["file"])
@@ -119,6 +124,7 @@ def main():
     parser.add_argument("--jobs", type=int, choices=range(1, 7), default=2)
     parser.add_argument("--kit", type=Path, default=MANAGER / "dist/CC皮肤")
     parser.add_argument("--lab", type=Path, default=MANAGER / "lab")
+    parser.add_argument("--beta11-app", type=Path, help="Read compiler references from the installed beta11 Launcher/App")
     parser.add_argument("--key", type=Path, default=pack.LOCAL_KEY)
     parser.add_argument("--library", type=Path, default=ART / "encoded")
     parser.add_argument("--out", type=Path)
@@ -136,11 +142,18 @@ def main():
         assembly.build(opt.edition, workers=opt.jobs)
     if opt.action in ("build", "combine"):
         shape(opt.edition, entries, target)
+        if opt.edition == "motion":
+            import long_hair
+            for key in entries:
+                long_hair.rebuild_parts(key, WORKSPACE, ART / "long-hair")
         return
+    if opt.edition == "motion":
+        target = ART / "long-hair"
+        cfg = dict(cfg, version=RELEASE_VERSION)
     kit, lab = opt.kit.resolve(), opt.lab.resolve()
     items = specs(opt.edition, entries, target)
     if opt.action == "tables":
-        tables(items, entries, kit, lab, opt.jobs)
+        tables(items, entries, kit, lab, opt.jobs, opt.beta11_app)
     elif opt.action == "compress":
         library = archive.Library(mkdir(opt.library.resolve()), EXE, threads=opt.jobs)
         for row in items:
@@ -157,7 +170,7 @@ def main():
         )
         need(not destination.exists(), "Specify a new output path")
         note = (
-            NOTES if opt.with_voice else NOTES + " 本套装包不含配音，保留已有声音设置。"
+            NOTES if opt.with_voice else NOTES + "衣装版保留已有语音。"
         )
         info = pack.build_pack(
             out_path=destination,

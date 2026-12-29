@@ -27,7 +27,7 @@ from workio import (
 CUT = ART / "tools/Cut.exe"
 
 
-def merge_clothing(root, desc, target):
+def merge_clothing(root, desc, target, *, character_builder=None):
     """Build a single body module from the editable body and leg source meshes."""
     parts = assembly.load_parts(MODEL, root, desc)
 
@@ -62,7 +62,8 @@ def merge_clothing(root, desc, target):
         [q["name"] for q in mat],
     )
     need(all(a["material"] == a["index"] for a in mat), "Ambiguous material order")
-    profile = assembly.fill_character(MODEL, MODEL / "core", root, desc, target)
+    builder = character_builder or assembly.fill_character
+    profile = builder(MODEL, MODEL / "core", root, desc, target)
     if "lg" in desc["parts"]:
         skin = load(target / "skin.json")
         del skin["parts"]["lg"]

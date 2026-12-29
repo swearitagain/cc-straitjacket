@@ -111,12 +111,13 @@ def load_slot_table(tables_dir: Path, expected_name: str) -> tuple[dict[str, Any
     for s in range(30):
         p8 = tables_dir / f"8-{s}.json"
         p9 = tables_dir / f"9-{s}.json"
-        if not p8.is_file() or not p9.is_file():
-            raise FileNotFoundError(f"Missing verified slot table for slot {s}: {p8} / {p9}")
+        p11 = tables_dir / f"11-{s}.json"
+        if not all(p.is_file() for p in (p8, p9, p11)):
+            raise FileNotFoundError(f"Missing verified slot table for slot {s}: {p8} / {p9} / {p11}")
         d8 = json.loads(p8.read_bytes())
         d9 = json.loads(p9.read_bytes())
-        if d8 != d9:
-            raise ValueError(f"beta8 and beta9 slot {s} tables differ in {tables_dir}")
+        if not d8 == d9 == json.loads(p11.read_bytes()):
+            raise ValueError(f"beta8, beta9 and beta11 slot {s} tables differ in {tables_dir}")
         row = d8["row"]
         if row["slot"] != s or row["model"] != 7900 + s or row["name"] != expected_name:
             raise ValueError(f"unexpected slot {s} metadata in {tables_dir}: {row.get('name')!r} != {expected_name!r}")
@@ -325,21 +326,16 @@ def build_pack(
     }
 
     launcher_map = {
-        "1.3.3": {
-            "importDll": "Import8.dll",
+        launcher: {
+            "importDll": f"Import{n}.dll",
             "files": {
-                k: versions["2.8.2-preview-8"][k]
+                k: versions[f"2.8.2-preview-{n}"][k]
                 for k in ("NightreignModLauncher.Core.dll", "NightreignModLauncher.Infrastructure.dll", "coreclr.dll")
             },
-        },
-        "1.3.4": {
-            "importDll": "Import9.dll",
-            "files": {
-                k: versions["2.8.2-preview-9"][k]
-                for k in ("NightreignModLauncher.Core.dll", "NightreignModLauncher.Infrastructure.dll", "coreclr.dll")
-            },
-        },
+        }
+        for launcher, n in (("1.3.3", 8), ("1.3.4", 9), ("1.3.5", 11))
     }
+    launcher_map.update(json.loads(versions_file.with_name("extra-launchers.json").read_bytes()))
     runtime_map = {
         rel_id: {k: v for k, v in dlls.items() if k.startswith("Data/")}
         for rel_id, dlls in versions.items()

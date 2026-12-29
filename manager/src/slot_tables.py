@@ -67,7 +67,8 @@ def verify_nrmorph2_header(face: bytes, slot: int) -> None:
 
 def run_one(job: tuple[dict, int, int, Path]) -> tuple[str, int, int]:
     spec, beta, slot, tmp_root = job
-    app = LAB / f"beta{beta}" / "Launcher" / "App"
+    app = spec.get("beta11App") if beta == 11 else None
+    app = app or LAB / f"beta{beta}" / "Launcher" / "App"
     with tempfile.TemporaryDirectory(prefix=f"CC-stage-{spec['id'][:2]}-{beta}-{slot}-", dir=tmp_root) as td:
         data = Path(td) / "Data"
         user = data / "Skins" / "_user"

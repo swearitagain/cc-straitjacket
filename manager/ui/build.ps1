@@ -1,4 +1,4 @@
-﻿param([string]$Output, [switch]$Proof, [switch]$ToolOnly)
+﻿param([string]$Output, [switch]$Proof, [switch]$ToolOnly, [string]$IconPath)
 $ErrorActionPreference = 'Stop'
 if (-not $Output) { $Output = Join-Path $PSScriptRoot '..\dist\CC皮肤' }
 $null = New-Item -Type Directory -Path $Output -Force
@@ -10,7 +10,7 @@ $opts = @('/nologo','/target:winexe','/platform:x64','/codepage:65001','/optimiz
           '/r:System.Web.Extensions.dll,System.Windows.Forms.dll,System.Drawing.dll',
           "/resource:$PSScriptRoot\Window.xaml,Window.xaml","/win32manifest:$PSScriptRoot\app.manifest")
 if (-not $ToolOnly) {
-    $ico = Join-Path $PSScriptRoot 'avatar.ico'
+    $ico = if ($IconPath) { (Resolve-Path -LiteralPath $IconPath).Path } else { Join-Path $PSScriptRoot 'avatar.ico' }
     if (Test-Path -LiteralPath $ico -PathType Leaf) { $opts += "/win32icon:$ico" }
 }
 $files = @('Core.cs','Manager.cs','Choices.cs','Emblems.cs')
